@@ -1,7 +1,7 @@
-﻿{
+{
   "manifest_version": 3,
   "name": "NJU Auto Auth Login",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "自动监控南京大学统一身份认证登录状态，过期时自动重新登录",
   "permissions": [
     "storage",
@@ -13,7 +13,8 @@
   ],
   "host_permissions": [
     "https://authserver.nju.edu.cn/*",
-    "https://xk.nju.edu.cn/*"
+    "https://xk.nju.edu.cn/*",
+    "https://selearning.nju.edu.cn/*"
   ],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
@@ -30,6 +31,11 @@
     {
       "matches": ["https://xk.nju.edu.cn/xsxkapp/sys/xsxkapp/*default/index.do"],
       "js": ["content/content_xk.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://selearning.nju.edu.cn/login/index.php*"],
+      "js": ["content/content_selearning.js"],
       "run_at": "document_idle"
     }
   ],

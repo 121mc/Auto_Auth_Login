@@ -9,6 +9,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const periodicCheckToggle = document.getElementById('periodicCheckToggle');
   const periodicCheckRow = document.getElementById('periodicCheckRow');
   const courseAutoLoginToggle = document.getElementById('courseAutoLoginToggle');
+  const selearningAutoLoginToggle = document.getElementById('selearningAutoLoginToggle');
   const saveBtn = document.getElementById('saveBtn');
   const togglePasswordBtn = document.getElementById('togglePassword');
   const clearLogBtn = document.getElementById('clearLogBtn');
@@ -21,7 +22,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ----- Load saved settings -----
   const data = await chrome.storage.local.get([
     'nju_username', 'nju_password', 'nju_enabled',
-    'nju_auth_auto_login', 'nju_course_auto_login', 'nju_page_auto_login',
+    'nju_auth_auto_login', 'nju_course_auto_login', 'nju_selearning_auto_login', 'nju_page_auto_login',
     'nju_last_check', 'nju_next_check', 'nju_login_count',
     'nju_status', 'nju_logs'
   ]);
@@ -34,6 +35,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   authAutoLoginToggle.checked = data.nju_auth_auto_login ?? legacyPageAutomation;
   periodicCheckToggle.checked = authAutoLoginToggle.checked && data.nju_enabled === true;
   courseAutoLoginToggle.checked = data.nju_course_auto_login ?? legacyPageAutomation;
+  selearningAutoLoginToggle.checked = data.nju_selearning_auto_login === true;
   updatePeriodicCheckAvailability();
   updateStatus(data.nju_status || 'idle');
   updateNextCheckDisplay(data.nju_next_check);
@@ -145,6 +147,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const enabled = courseAutoLoginToggle.checked;
     await chrome.storage.local.set({ nju_course_auto_login: enabled });
     showToast(enabled ? '选课页面自动登录已开启' : '选课页面自动登录已关闭', 'success');
+  });
+
+  selearningAutoLoginToggle.addEventListener('change', async () => {
+    const enabled = selearningAutoLoginToggle.checked;
+    await chrome.storage.local.set({ nju_selearning_auto_login: enabled });
+    showToast(enabled ? 'selearning 自动跳转已开启' : 'selearning 自动跳转已关闭', 'success');
   });
 
   function updatePeriodicCheckAvailability() {
