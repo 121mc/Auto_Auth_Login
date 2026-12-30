@@ -647,6 +647,196 @@
     return best;
   }
 
+  function makeGrayContrastImageData(imageData) {
+    const src = imageData.data;
+    const dst = new Uint8ClampedArray(src.length);
+    for (let i = 0; i < src.length; i += 4) {
+      const lum = 0.299 * src[i] + 0.587 * src[i + 1] + 0.114 * src[i + 2];
+      const val = Math.max(0, Math.min(255, Math.round((lum - 128) * 1.5 + 128)));
+      dst[i] = val;
+      dst[i + 1] = val;
+      dst[i + 2] = val;
+      dst[i + 3] = src[i + 3];
+    }
+    return new ImageData(dst, imageData.width, imageData.height);
+  }
+
+  function isValidCharBox(box, imageWidth, imageHeight) {
+    const w = box[2] - box[0];
+    const h = box[3] - box[1];
+    if (w < 8 || h < 8 || Math.max(w, h) < 20 || w > 85 || h > 85) return false;
+    if (box[0] >= imageWidth * (230 / 310) && box[1] >= imageHeight * (124 / 155)) return false;
+    return true;
+  }
+
+  function extractDominantColorMask(crop) {
+    const { width: w, height: h, data: d } = crop;
+    const br = [], bg = [], bb = [];
+    for (let x = 0; x < w; x++) {
+      const i1 = x * 4;
+      const i2 = ((h - 1) * w + x) * 4;
+      br.push(d[i1], d[i2]);
+      bg.push(d[i1 + 1], d[i2 + 1]);
+      bb.push(d[i1 + 2], d[i2 + 2]);
+    }
+    for (let y = 1; y < h - 1; y++) {
+      const i1 = (y * w) * 4;
+      const i2 = (y * w + w - 1) * 4;
+      br.push(d[i1], d[i2]);
+      bg.push(d[i1 + 1], d[i2 + 1]);
+      bb.push(d[i1 + 2], d[i2 + 2]);
+    }
+    br.sort((a, b) => a - b);
+    bg.sort((a, b) => a - b);
+    bb.sort((a, b) => a - b);
+    const mid = br.length >> 1;
+    const rBg = br[mid], gBg = bg[mid], bBg = bb[mid];
+
+    const counts = new Map();
+    let bestKey = 0, bestCount = 0;
+    const x0 = Math.floor(w * 0.12), x1 = Math.ceil(w * 0.88);
+    const y0 = Math.floor(h * 0.12), y1 = Math.ceil(h * 0.88);
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const i = (y * w + x) * 4;
+        const distBg = Math.abs(d[i] - rBg) + Math.abs(d[i + 1] - gBg) + Math.abs(d[i + 2] - bBg);
+        if (distBg < 36) continue;
+        const key = ((d[i] >> 2) << 12) | ((d[i + 1] >> 2) << 6) | (d[i + 2] >> 2);
+        const c = (counts.get(key) || 0) + 1;
+        counts.set(key, c);
+        if (c > bestCount) {
+          bestCount = c;
+          bestKey = key;
+        }
+      }
+    }
+
+    let sr = 0, sg = 0, sb = 0, sc = 0;
+    const cr0 = ((bestKey >> 12) & 63) * 4 + 2;
+    const cg0 = ((bestKey >> 6) & 63) * 4 + 2;
+    const cb0 = (bestKey & 63) * 4 + 2;
+    for (let i = 0; i < d.length; i += 4) {
+      if (Math.abs(d[i] - cr0) + Math.abs(d[i + 1] - cg0) + Math.abs(d[i + 2] - cb0) <= 24) {
+        sr += d[i];
+        sg += d[i + 1];
+        sb += d[i + 2];
+        sc++;
+      }
+    }
+    const rCh = sc ? sr / sc : cr0;
+    const gCh = sc ? sg / sc : cg0;
+    const bCh = sc ? sb / sc : cb0;
+
+    const out = new Uint8ClampedArray(d.length);
+    for (let i = 0; i < d.length; i += 4) {
+      const dist = Math.abs(d[i] - rCh) + Math.abs(d[i + 1] - gCh) + Math.abs(d[i + 2] - bCh);
+      const v = Math.max(0, Math.min(255, Math.round((dist - 12) * 4.5)));
+      out[i] = v;
+      out[i + 1] = v;
+      out[i + 2] = v;
+      out[i + 3] = 255;
+    }
+    return new ImageData(out, w, h);
+  }
+
+  async function evaluateCandidateBox(image, box, indices, angles) {
+    const [x1, y1, x2, y2] = box;
+    const padding = Math.max(2, Math.round(Math.max(x2 - x1, y2 - y1) * 0.15));
+    const crop = cropImageData(
+      image,
+      Math.max(0, x1 - padding),
+      Math.max(0, y1 - padding),
+      Math.min(image.width, x2 + padding),
+      Math.min(image.height, y2 + padding)
+    );
+    const scored = await scoreRotatedCandidate(crop, indices, angles);
+    return {
+      box,
+      crop,
+      scores: scored.scores,
+      center: { x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2) }
+    };
+  }
+
+  async function solveWordCaptcha(imageBase64, words) {
+    if (!Array.isArray(words) || words.length !== 3 ||
+        words.some(word => typeof word !== 'string' || Array.from(word).length !== 1)) {
+      throw new Error('验证码目标文字无效。');
+    }
+    await Promise.all([loadCharset(), loadOcrSession(), loadDetSession()]);
+    const image = await decodeImage(imageBase64);
+    const indices = words.map(word => charset.indexOf(word));
+    if (indices.some(index => index < 0)) throw new Error('无法识别本次目标文字。');
+
+    const angles = [-45, -30, -15, 0, 15, 30, 45].map(a => (a + 360) % 360);
+    const rawOrigBoxes = (await runTargetDetection(image))
+      .filter(box => box[2] > box[0] && box[3] > box[1])
+      .sort((a, b) => b[4] - a[4]);
+    const origBoxes = rawOrigBoxes.filter(box => isValidCharBox(box, image.width, image.height));
+
+    const candidates = [];
+    for (const box of origBoxes.slice(0, 4)) {
+      candidates.push(await evaluateCandidateBox(image, box, indices, angles));
+    }
+
+    let match = candidates.length >= words.length ? findBestTargetAssignment(candidates, words.length) : null;
+    const isConfident = m => (
+      m &&
+      candidates.length >= 4 &&
+      ((m.margin >= 4.0 && m.assignments.every((boxIdx, targetIdx) => candidates[boxIdx].scores[targetIdx] >= -4.8)) ||
+       (m.margin >= 2.0 && m.assignments.every((boxIdx, targetIdx) => candidates[boxIdx].scores[targetIdx] >= -3.0)))
+    );
+
+    if (!isConfident(match)) {
+      const grayImage = makeGrayContrastImageData(image);
+      const rawGrayBoxes = (await runTargetDetection(grayImage))
+        .filter(box => box[2] > box[0] && box[3] > box[1]);
+      const grayBoxes = rawGrayBoxes.filter(box => isValidCharBox(box, image.width, image.height));
+      const extraBoxes = [...origBoxes.slice(4), ...grayBoxes].sort((a, b) => b[4] - a[4]);
+
+      for (const box of extraBoxes) {
+        if (candidates.length >= 6) break;
+        if (candidates.some(c => iou(c.box, box) > 0.45)) continue;
+        candidates.push(await evaluateCandidateBox(image, box, indices, angles));
+      }
+
+      if (candidates.length < words.length) {
+        const fallbackBoxes = [...rawOrigBoxes, ...rawGrayBoxes].sort((a, b) => b[4] - a[4]);
+        for (const box of fallbackBoxes) {
+          if (candidates.length >= 6) break;
+          if (candidates.some(c => iou(c.box, box) > 0.45)) continue;
+          candidates.push(await evaluateCandidateBox(image, box, indices, angles));
+        }
+      }
+
+      if (candidates.length < words.length) throw new Error('未能识别出足够的候选文字。');
+      match = findBestTargetAssignment(candidates, words.length);
+
+      if (
+        !match ||
+        match.assignments.some((boxIdx, targetIdx) => candidates[boxIdx].scores[targetIdx] < -3.0) ||
+        match.margin < 2.0
+      ) {
+        for (const candidate of candidates) {
+          if (Math.max(...candidate.scores) > -0.3) continue;
+          const maskCrop = extractDominantColorMask(candidate.crop);
+          const maskScored = await scoreRotatedCandidate(maskCrop, indices, angles);
+          for (let t = 0; t < indices.length; t++) {
+            if (maskScored.scores[t] > candidate.scores[t]) {
+              candidate.scores[t] = maskScored.scores[t];
+            }
+          }
+        }
+        match = findBestTargetAssignment(candidates, words.length);
+      }
+    }
+
+    if (!match || match.assignments.some((index, target) => !Number.isFinite(candidates[index].scores[target]))) {
+      throw new Error('未能完成目标文字匹配。');
+    }
+    return match.assignments.map(index => candidates[index].center);
+  }
+
   // --- Solve Click Captcha ---
   async function solveClickCaptcha(imageDataBase64, captureDebug = false) {
     const totalStartedAt = performance.now();
@@ -998,10 +1188,12 @@
         const imageData = ctx.getImageData(0, 0, img.width, img.height);
         resolve(imageData);
       };
-      img.onerror = reject;
+      img.onerror = () => reject(new Error('验证码图片解码失败'));
       img.src = base64Data;
     });
   }
+
+  let inferenceQueue = Promise.resolve();
 
   // --- Message listener ---
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1016,7 +1208,13 @@
     }
 
     if (message.action === 'offscreen_solveClickCaptcha') {
-      solveClickCaptcha(message.imageData, message.captureDebug === true)
+      const solve = () => message.words === undefined
+        ? solveClickCaptcha(message.imageData, message.captureDebug === true)
+        : solveWordCaptcha(message.imageData, message.words).then(coordinates => ({ coordinates }));
+      // Both strategies reuse the same detection tensor and scratch canvases.
+      const result = inferenceQueue.then(solve);
+      inferenceQueue = result.catch(() => {});
+      result
         .then(output => {
           sendResponse({ result: output.coordinates, debugDetails: output.debugDetails });
         })

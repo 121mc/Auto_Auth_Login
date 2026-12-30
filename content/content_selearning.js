@@ -48,13 +48,7 @@
     }
   }
 
-  chrome.storage.local.get(['nju_selearning_auto_login']).then(data => {
-    if (data.nju_selearning_auto_login !== true) return;
-
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', run);
-    } else {
-      run();
-    }
+  watchCaptchas('nju_selearning_auto_login').then(captchas => {
+    if (captchas.enabled) run();
   });
 })();

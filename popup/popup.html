@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>NJU Auto Auth Login</title>
+  <title>NJU自动登录助手</title>
+  <link rel="icon" type="image/png" sizes="128x128" href="../icons/icon128.png">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -11,7 +12,7 @@
     <header class="header">
       <div class="brand">
         <img src="../icons/icon128.png" alt="">
-        <div><h1>NJU 自动认证</h1><p>统一身份认证助手</p></div>
+        <h1>NJU自动登录助手</h1>
       </div>
       <div class="status-card" id="statusCard" role="status">
         <div class="status-indicator"><i class="status-dot" id="statusDot"></i><b class="status-text" id="statusText">未配置</b></div>
@@ -53,6 +54,10 @@
       <div class="toggle-row">
         <div class="setting-copy"><label for="selearningAutoLoginToggle">selearning</label><span>进入登录页时自动点击统一认证</span></div>
         <label class="toggle-switch" aria-label="selearning页面自动跳转"><input type="checkbox" id="selearningAutoLoginToggle"><i></i></label>
+      </div>
+      <div class="toggle-row">
+        <div class="setting-copy"><label for="sportsCaptchaToggle">体育部预约网站</label><span>自动处理预约页面上的验证码</span></div>
+        <label class="toggle-switch" aria-label="体育部预约网站自动验证"><input type="checkbox" id="sportsCaptchaToggle"><i></i></label>
       </div>
     </section>
 

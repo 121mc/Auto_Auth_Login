@@ -102,14 +102,14 @@ async function offscreenRequest(message, timeoutMs) {
   }
 }
 
-async function handleSolveClickCaptcha(imageData, context) {
+async function handleSolveClickCaptcha(imageData, context, words) {
   const startedAt = Date.now();
   const data = await chrome.storage.local.get(['nju_debug_mode', 'nju_debug_session_id']);
   const sessionId = data.nju_debug_mode && data.nju_debug_session_id;
   const details = { captchaType: 'click', sessionId, imageData, context, startedAt };
   try {
     const output = await offscreenRequest({
-      action: 'offscreen_solveClickCaptcha', imageData, captureDebug: Boolean(sessionId)
+      action: 'offscreen_solveClickCaptcha', imageData, words, captureDebug: Boolean(sessionId)
     }, 60000);
     if (sessionId) saveDebug({ ...details, result: output.result, debugDetails: output.debugDetails });
     return { result: output.result };
@@ -130,7 +130,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       result = offscreenRequest({ action: 'offscreen_prewarmClickCaptcha' }, 30000);
       break;
     case 'solveClickCaptcha':
-      result = handleSolveClickCaptcha(message.imageData, message.debugContext);
+      result = handleSolveClickCaptcha(message.imageData, message.debugContext, message.words);
       break;
     case 'recordSliderCaptchaDebug':
       result = recordSliderDebug(message, sender);

@@ -9,6 +9,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const periodicCheckToggle = document.getElementById('periodicCheckToggle');
   const periodicCheckRow = document.getElementById('periodicCheckRow');
   const courseAutoLoginToggle = document.getElementById('courseAutoLoginToggle');
+  const sportsCaptchaToggle = document.getElementById('sportsCaptchaToggle');
   const selearningAutoLoginToggle = document.getElementById('selearningAutoLoginToggle');
   const saveBtn = document.getElementById('saveBtn');
   const togglePasswordBtn = document.getElementById('togglePassword');
@@ -21,7 +22,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ----- Load saved settings -----
   const data = await chrome.storage.local.get([
     'nju_username', 'nju_password', 'nju_enabled',
-    'nju_auth_auto_login', 'nju_course_auto_login', 'nju_selearning_auto_login', 'nju_page_auto_login',
+    'nju_auth_auto_login', 'nju_course_auto_login', 'nju_selearning_auto_login', 'nju_sports_captcha', 'nju_page_auto_login',
     'nju_next_check',
     'nju_status', 'nju_logs'
   ]);
@@ -34,6 +35,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   authAutoLoginToggle.checked = data.nju_auth_auto_login ?? legacyPageAutomation;
   periodicCheckToggle.checked = authAutoLoginToggle.checked && data.nju_enabled === true;
   courseAutoLoginToggle.checked = data.nju_course_auto_login ?? legacyPageAutomation;
+  sportsCaptchaToggle.checked = data.nju_sports_captcha === true;
   selearningAutoLoginToggle.checked = data.nju_selearning_auto_login === true;
   updatePeriodicCheckAvailability();
   updateStatus(data.nju_status || 'idle');
@@ -150,6 +152,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const enabled = selearningAutoLoginToggle.checked;
     await chrome.storage.local.set({ nju_selearning_auto_login: enabled });
     showToast(enabled ? 'selearning 自动跳转已开启' : 'selearning 自动跳转已关闭', 'success');
+  });
+
+  sportsCaptchaToggle.addEventListener('change', async () => {
+    const enabled = sportsCaptchaToggle.checked;
+    await chrome.storage.local.set({ nju_sports_captcha: enabled });
+    showToast(enabled ? '体育部预约自动验证已开启' : '体育部预约自动验证已关闭', 'success');
   });
 
   function updatePeriodicCheckAvailability() {

@@ -28,52 +28,8 @@ function createLoginObserver(context) {
     chrome.storage.onChanged.removeListener(onSettings);
   }
 
-  function waitForFrames(step) {
-    check();
-    return new Promise((resolve, reject) => {
-      let frame;
-      function cleanup() {
-        cancelAnimationFrame(frame);
-        signal.removeEventListener('abort', abort);
-      }
-      function abort() {
-        cleanup();
-        reject(signal.reason);
-      }
-      function tick(now) {
-        if (signal.aborted) return;
-        try {
-          check();
-          if (!step(now)) {
-            frame = requestAnimationFrame(tick);
-            return;
-          }
-          cleanup();
-          resolve();
-        } catch (error) {
-          cleanup();
-          reject(error);
-        }
-      }
-      signal.addEventListener('abort', abort, { once: true });
-      frame = requestAnimationFrame(tick);
-    });
-  }
-
-  function sleep(ms) {
-    check();
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener('abort', abort);
-        resolve();
-      }, ms);
-      function abort() {
-        clearTimeout(timer);
-        reject(signal.reason);
-      }
-      signal.addEventListener('abort', abort, { once: true });
-    });
-  }
+  const { waitForFrames, sleep, waitForVerification } =
+    createCaptchaTiming(signal, check, leftLoginPage, getLoginErrorText);
 
   function getLoginErrorText() {
     const errorTip = document.querySelector('.login-main #showErrorTip');
@@ -93,24 +49,7 @@ function createLoginObserver(context) {
       if (errorText) throw new Error('登录失败，' + errorText);
       await sleep(100);
     }
-    throw Object.assign(new Error('滑块已通过，但未能确认登录结果'), { unconfirmed: true });
-  }
-
-  async function waitForVerification(container) {
-    const deadline = Date.now() + 2500;
-    while (Date.now() < deadline) {
-      if (leftLoginPage()) return { type: 'redirect', message: '页面已跳转，等待后台确认' };
-      if (container.classList.contains('sliderContainer_success')) {
-        return { type: 'success-class', message: '滑块校验已通过' };
-      }
-      const errorText = getLoginErrorText();
-      if (errorText) throw new Error('登录失败，' + errorText);
-      if (container.classList.contains('sliderContainer_fail')) {
-        return { type: 'failure-class', message: '滑块校验失败' };
-      }
-      await sleep(100);
-    }
-    return { type: 'timeout', message: '滑块校验结果未确认' };
+    throw Object.assign(new Error('验证码已处理，但未能确认登录结果'), { unconfirmed: true });
   }
 
   return {

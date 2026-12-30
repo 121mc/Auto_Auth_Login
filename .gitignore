@@ -4,6 +4,8 @@
 # Packaged extension
 *.crx
 
+node_modules/
+
 # OS files
 Thumbs.db
 Desktop.ini

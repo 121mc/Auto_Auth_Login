@@ -7,7 +7,7 @@ svg{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;str
 .container{display:flex;flex-direction:column;gap:8px;padding:12px}
 .header,.brand,.status-indicator,.section-heading,.toggle-row,.log-header,.log-title,.log-actions,.primary-btn{display:flex;align-items:center}
 .header{justify-content:space-between;min-height:42px;padding:0 2px}
-.brand{gap:9px;min-width:0}.brand img{width:34px;height:34px;border-radius:10px}.brand h1{margin:0;font-size:16px;line-height:20px;letter-spacing:-.3px}.brand p{margin:1px 0 0;color:var(--text-tertiary);font-size:10.5px}
+.brand{gap:9px;min-width:0}.brand img{width:34px;height:34px}.brand h1{margin:0;font-size:16px;line-height:20px;letter-spacing:-.3px}.brand p{margin:1px 0 0;color:var(--text-tertiary);font-size:10.5px}
 .status-card{min-width:100px;padding:6px 9px;border-radius:12px;background:var(--card);text-align:right}
 .status-indicator{justify-content:flex-end;gap:6px}.status-dot{width:7px;height:7px;border-radius:50%;background:var(--text-tertiary)}.status-text{font-size:11.5px}.status-card small{display:block;margin-top:1px;color:var(--text-tertiary);font-size:9.5px}.status-card strong{color:var(--text-secondary);font-weight:600}
 .status-card.active .status-dot{background:var(--success);box-shadow:0 0 0 3px color-mix(in srgb,var(--success) 16%,transparent)}.status-card.checking .status-dot{background:var(--warning)}.status-card.error .status-dot{background:var(--error)}
