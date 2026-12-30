@@ -112,7 +112,7 @@ async function handleSolveClickCaptcha(imageData, context, words) {
       action: 'offscreen_solveClickCaptcha', imageData, words, captureDebug: Boolean(sessionId)
     }, 60000);
     if (sessionId) saveDebug({ ...details, result: output.result, debugDetails: output.debugDetails });
-    return { result: output.result };
+    return { result: output.result, targetCount: output.targetCount };
   } catch (error) {
     if (sessionId) saveDebug({ ...details, error: error.message, debugDetails: error.debugDetails });
     throw error;

@@ -213,7 +213,7 @@
       }
     }
 
-    const cleaned = result.trim().replace(/[^\u4e00-\u9fa5]/g, '');
+    const cleaned = result.replace(/\P{Script=Han}/gu, '');
 
     console.log(`[ONNX OCR] Raw: "${result}", Cleaned: "${cleaned}"`);
     if (includeDebugDetails) {
@@ -543,18 +543,6 @@
     };
   }
 
-  function cleanClickTargetText(ocrText) {
-    const isHanCharacter = char => /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u.test(char);
-    const chineseCharacters = Array.from(ocrText || '').filter(isHanCharacter);
-    const targets = chineseCharacters.join('');
-    return {
-      chineseOnlyText: targets,
-      targets,
-      targetCount: chineseCharacters.length,
-      isValid: chineseCharacters.length === 4
-    };
-  }
-
   function scoreTargetsFromOutput(outputData, numClasses, seqLen, targetIndices) {
     const bestScores = targetIndices.map(() => -Infinity);
     for (let step = 0; step < seqLen; step++) {
@@ -610,41 +598,6 @@
 
   async function scoreRotatedCandidate(candidateImage, targetIndices, angles) {
     return scoreRotatedCandidateSerial(candidateImage, targetIndices, angles);
-  }
-
-  function findBestTargetAssignment(candidates, targetCount) {
-    let best = null;
-    let secondBestScore = -Infinity;
-
-    function search(targetIndex, usedBoxes, assignments, score) {
-      if (targetIndex === targetCount) {
-        if (!best || score > best.score) {
-          if (best) secondBestScore = best.score;
-          best = { score, assignments: assignments.slice() };
-        } else if (score > secondBestScore) {
-          secondBestScore = score;
-        }
-        return;
-      }
-
-      for (let boxIndex = 0; boxIndex < candidates.length; boxIndex++) {
-        if (usedBoxes.has(boxIndex)) continue;
-        usedBoxes.add(boxIndex);
-        assignments.push(boxIndex);
-        search(
-          targetIndex + 1,
-          usedBoxes,
-          assignments,
-          score + candidates[boxIndex].scores[targetIndex]
-        );
-        assignments.pop();
-        usedBoxes.delete(boxIndex);
-      }
-    }
-
-    search(0, new Set(), [], 0);
-    if (best) best.margin = best.score - secondBestScore;
-    return best;
   }
 
   function makeGrayContrastImageData(imageData) {
@@ -759,8 +712,8 @@
   }
 
   async function solveWordCaptcha(imageBase64, words) {
-    if (!Array.isArray(words) || words.length !== 3 ||
-        words.some(word => typeof word !== 'string' || Array.from(word).length !== 1)) {
+    if (!Array.isArray(words) || !words.length ||
+        words.some(word => typeof word !== 'string' || !/^\p{Script=Han}$/u.test(word))) {
       throw new Error('验证码目标文字无效。');
     }
     await Promise.all([loadCharset(), loadOcrSession(), loadDetSession()]);
@@ -775,14 +728,14 @@
     const origBoxes = rawOrigBoxes.filter(box => isValidCharBox(box, image.width, image.height));
 
     const candidates = [];
-    for (const box of origBoxes.slice(0, 4)) {
+    for (const box of origBoxes) {
       candidates.push(await evaluateCandidateBox(image, box, indices, angles));
     }
 
-    let match = candidates.length >= words.length ? findBestTargetAssignment(candidates, words.length) : null;
+    let match = findBestTargetAssignment(candidates, words.length);
     const isConfident = m => (
       m &&
-      candidates.length >= 4 &&
+      candidates.length > words.length &&
       ((m.margin >= 4.0 && m.assignments.every((boxIdx, targetIdx) => candidates[boxIdx].scores[targetIdx] >= -4.8)) ||
        (m.margin >= 2.0 && m.assignments.every((boxIdx, targetIdx) => candidates[boxIdx].scores[targetIdx] >= -3.0)))
     );
@@ -792,10 +745,7 @@
       const rawGrayBoxes = (await runTargetDetection(grayImage))
         .filter(box => box[2] > box[0] && box[3] > box[1]);
       const grayBoxes = rawGrayBoxes.filter(box => isValidCharBox(box, image.width, image.height));
-      const extraBoxes = [...origBoxes.slice(4), ...grayBoxes].sort((a, b) => b[4] - a[4]);
-
-      for (const box of extraBoxes) {
-        if (candidates.length >= 6) break;
+      for (const box of grayBoxes) {
         if (candidates.some(c => iou(c.box, box) > 0.45)) continue;
         candidates.push(await evaluateCandidateBox(image, box, indices, angles));
       }
@@ -803,7 +753,7 @@
       if (candidates.length < words.length) {
         const fallbackBoxes = [...rawOrigBoxes, ...rawGrayBoxes].sort((a, b) => b[4] - a[4]);
         for (const box of fallbackBoxes) {
-          if (candidates.length >= 6) break;
+          if (candidates.length >= words.length) break;
           if (candidates.some(c => iou(c.box, box) > 0.45)) continue;
           candidates.push(await evaluateCandidateBox(image, box, indices, angles));
         }
@@ -834,7 +784,7 @@
     if (!match || match.assignments.some((index, target) => !Number.isFinite(candidates[index].scores[target]))) {
       throw new Error('未能完成目标文字匹配。');
     }
-    return match.assignments.map(index => candidates[index].center);
+    return { coordinates: match.assignments.map(index => candidates[index].center), targetCount: words.length };
   }
 
   // --- Solve Click Captcha ---
@@ -857,7 +807,7 @@
           input: '从 y=100 开始的提示条中匹配括号，裁出括号内文字',
           preprocessing: '灰度括号模板匹配阈值为 0.85，裁剪后反色并补 6px 白边，等比缩放到高度 64，像素归一化到 [0,1]',
           decoding: 'CTC 去重与去 blank，仅保留中文字符',
-          targetCleaning: '仅保留汉字，必须恰好为四字'
+          targetCleaning: '按识别顺序保留汉字，目标数量由提示内容决定。'
         },
         targetDetection: {
           model: 'models/common_det.onnx',
@@ -924,8 +874,7 @@
         : promptOcrOutput;
       console.log(`[ONNX Click] Bottom bar cleaned OCR: "${cleanedOcrText}"`);
 
-      const targetCleaning = cleanClickTargetText(cleanedOcrText);
-      const targets = targetCleaning.targets;
+      const targets = Array.from(cleanedOcrText);
       console.log(`[ONNX Click] Target characters to click in order: "${targets}"`);
       if (debugDetails) {
         debugDetails.promptRecognition.modelDecodedResult = promptOcrOutput.modelDecodedResult;
@@ -933,16 +882,14 @@
         debugDetails.promptRecognition.sequenceLength = promptOcrOutput.sequenceLength;
         debugDetails.promptRecognition.predictedIndices = promptOcrOutput.predictedIndices;
         debugDetails.promptRecognition.decodedIndices = promptOcrOutput.decodedIndices;
-        debugDetails.promptRecognition.targetCleaning = targetCleaning;
-        debugDetails.promptRecognition.extractedTargets = Array.from(targets);
+        debugDetails.promptRecognition.targetCleaning = {
+          chineseOnlyText: cleanedOcrText, targetCount: targets.length, isValid: targets.length > 0
+        };
+        debugDetails.promptRecognition.extractedTargets = targets;
         debugDetails.promptRecognition.durationMs = Math.round((performance.now() - promptStartedAt) * 10) / 10;
       }
 
-      if (!targetCleaning.isValid) {
-        throw new Error(
-          `目标文字清洗后必须正好为4个汉字，当前为 ${targetCleaning.targetCount} 个: "${targets}"`
-        );
-      }
+      if (!targets.length) throw new Error('图片提示中未识别出目标汉字');
 
       // 4. Run target detection on the full image.
       currentStage = '候选文字检测';
@@ -970,16 +917,16 @@
 
       console.log(`[ONNX Click] Filtered boxes: ${mainBoxes.length} boxes in main area`);
 
-      if (mainBoxes.length < 4) {
-        throw new Error(`目标检测只找到 ${mainBoxes.length} 个候选字，至少需要4个`);
+      if (mainBoxes.length < targets.length) {
+        throw new Error(`只找到 ${mainBoxes.length} 个候选字，需要 ${targets.length} 个`);
       }
 
-      const targetIndices = Array.from(targets).map(char => charset.indexOf(char));
+      const targetIndices = targets.map(char => charset.indexOf(char));
       if (targetIndices.some(index => index < 0)) {
         throw new Error(`目标字符不在OCR字符集中: ${targets}`);
       }
 
-      // 5. Score every detected crop against the four target characters while
+      // 5. Score every detected crop against the target characters while
       // rotating each crop to compensate for random glyph orientation.
       currentStage = '候选字旋转识别';
       if (debugDetails) debugDetails.stage = currentStage;
@@ -1041,7 +988,7 @@
           throw err;
         }
         if (debugCandidate) {
-          debugCandidate.coarseResults = Array.from(targets).map((target, targetIndex) => ({
+          debugCandidate.coarseResults = targets.map((target, targetIndex) => ({
             targetIndex,
             order: targetIndex + 1,
             target,
@@ -1162,7 +1109,7 @@
         debugDetails.timings.totalMs = Math.round((performance.now() - totalStartedAt) * 10) / 10;
       }
       console.log(`[ONNX Click] Successfully matched coordinates:`, rotationClickCoords);
-      return { coordinates: rotationClickCoords, debugDetails };
+      return { coordinates: rotationClickCoords, targetCount: targets.length, debugDetails };
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       if (debugDetails) {
@@ -1210,13 +1157,13 @@
     if (message.action === 'offscreen_solveClickCaptcha') {
       const solve = () => message.words === undefined
         ? solveClickCaptcha(message.imageData, message.captureDebug === true)
-        : solveWordCaptcha(message.imageData, message.words).then(coordinates => ({ coordinates }));
+        : solveWordCaptcha(message.imageData, message.words);
       // Both strategies reuse the same detection tensor and scratch canvases.
       const result = inferenceQueue.then(solve);
       inferenceQueue = result.catch(() => {});
       result
         .then(output => {
-          sendResponse({ result: output.coordinates, debugDetails: output.debugDetails });
+          sendResponse({ result: output.coordinates, targetCount: output.targetCount, debugDetails: output.debugDetails });
         })
         .catch(err => {
           console.error('[ONNX Click] Solve failed:', err);

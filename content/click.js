@@ -127,11 +127,11 @@ const clickCaptchas = (() => {
     const container = panel.parentElement;
     const prompt = container?.querySelector('.verify-msg, .verify-bar-area') ||
       panel.closest('.verify-img-out')?.parentElement?.querySelector('.verify-msg, .verify-bar-area');
-    const text = prompt?.textContent.replace(/\s+/gu, '') || '';
-    const match = text.match(/(?:点击|点选)(?:下列文字|图中的?|文字)?[:：]?(.*)/u);
+    const text = prompt?.textContent.trim() || '';
+    const match = text.match(/(?:点击|点选)\s*(?:图中的?)?(?:下列文字|下列汉字|文字|汉字)?\s*[:：]?\s*(.*)/su);
     if (!match) return null;
-    const words = match[1].match(/\p{Script=Han}/gu);
-    return words?.length === 3 ? words : null;
+    const targets = match[1].match(/^[【「《\[（(](.*)[】」》\]）)]/su)?.[1] ?? match[1];
+    return targets.match(/\p{Script=Han}/gu);
   }
 
   function detectWords() {
@@ -181,7 +181,9 @@ const clickCaptchas = (() => {
         });
         if (response?.error) throw new Error(response.error);
         const coords = response?.result;
-        if (!Array.isArray(coords) || coords.length !== (words?.length ?? 4)) {
+        const count = response?.targetCount;
+        if (!Number.isInteger(count) || count < 1 || (words && words.length !== count) ||
+            !Array.isArray(coords) || coords.length !== count) {
           throw new Error('验证码识别结果无效');
         }
         const points = [];

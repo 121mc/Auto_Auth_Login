@@ -507,9 +507,7 @@ function createPromptStage(prompt) {
     ['仅保留汉字', cleaning.chineseOnlyText ?? '-'],
     ['括号匹配分数', matches ? `L=${matches.left.score.toFixed(2)}, R=${matches.right.score.toFixed(2)}` : '-'],
     ['最终提取目标', createTargetChips(prompt.extractedTargets)],
-    ['数量严格校验', cleaning.targetCount == null
-      ? '-'
-      : `${cleaning.targetCount}/4（${cleaning.isValid ? '通过' : '失败，立即更换验证码'}）`],
+    ['目标字数', cleaning.targetCount ?? '-'],
     ['模型序列长度', prompt.sequenceLength],
     ['解码索引', Array.isArray(prompt.decodedIndices) ? prompt.decodedIndices.join(', ') : '-'],
     ['裁剪区域', `x=${crop.x}, y=${crop.y}, ${crop.width}×${crop.height}`],
@@ -520,7 +518,7 @@ function createPromptStage(prompt) {
   const note = document.createElement('p');
   note.className = 'pipeline-note';
   note.textContent = matches
-    ? '从 y=100 开始匹配左右括号，匹配分数均须达到 0.85。括号内文字反色并补 6px 白边后送入 OCR，识别结果必须恰好为四个汉字。'
+    ? '从 y=100 开始匹配左右括号，匹配分数均须达到 0.85。括号内文字反色并补 6px 白边后送入 OCR，按识别出的汉字数量匹配点击位置。'
     : '本记录未包含括号模板匹配信息。';
   section.appendChild(note);
   return section;
@@ -638,7 +636,7 @@ function createRotationInputGallery(results) {
   wrapper.className = 'rotation-inputs';
   const label = document.createElement('p');
   label.textContent = results.length
-    ? '该候选字针对四个目标分别取得最高分时的实际 OCR 输入图：'
+    ? '下图展示该候选字对各目标字取得最高分时的 OCR 输入。'
     : '该候选字尚未完成粗筛，因此没有旋转输入图。';
   wrapper.appendChild(label);
   const grid = document.createElement('div');
