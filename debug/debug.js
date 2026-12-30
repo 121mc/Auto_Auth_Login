@@ -443,18 +443,16 @@ function createPromptStage(prompt) {
   grid.className = 'stage-grid';
   grid.appendChild(createDebugImage(
     prompt.inputImageData,
-    '目标 OCR 实际输入原图（从验证码底部裁剪，未经替换）'
+    '目标 OCR 实际输入图'
   ));
   const crop = prompt.crop || {};
   const cleaning = prompt.targetCleaning || {};
-  const removedLeading = (cleaning.removedLeadingArtifacts || []).join('') || '无';
-  const removedTrailing = (cleaning.removedTrailingArtifacts || []).join('') || '无';
+  const matches = prompt.bracketMatches;
   grid.appendChild(createFacts([
     ['模型解码文本', prompt.modelDecodedResult ?? '识别尚未完成'],
     ['中文清洗结果', prompt.cleanedOcrResult ?? '识别尚未完成'],
     ['仅保留汉字', cleaning.chineseOnlyText ?? '-'],
-    ['首尾提示字清理', `开头移除：${removedLeading}；结尾移除：${removedTrailing}`],
-    ['边缘清理后', cleaning.afterEdgeCleanup ?? '-'],
+    ['括号匹配分数', matches ? `L=${matches.left.score.toFixed(2)}, R=${matches.right.score.toFixed(2)}` : '-'],
     ['最终提取目标', createTargetChips(prompt.extractedTargets)],
     ['数量严格校验', cleaning.targetCount == null
       ? '-'
@@ -462,13 +460,15 @@ function createPromptStage(prompt) {
     ['模型序列长度', prompt.sequenceLength],
     ['解码索引', Array.isArray(prompt.decodedIndices) ? prompt.decodedIndices.join(', ') : '-'],
     ['裁剪区域', `x=${crop.x}, y=${crop.y}, ${crop.width}×${crop.height}`],
-    ['裁剪比例', `${Math.round((prompt.cropRatio || 0) * 100)}%（底部区域）`],
+    ['白边宽度', prompt.padding == null ? '-' : `${prompt.padding}px`],
     ['阶段耗时', formatDuration(prompt.durationMs)]
   ]));
   section.appendChild(grid);
   const note = document.createElement('p');
   note.className = 'pipeline-note';
-  note.textContent = '固定清洗顺序：仅保留汉字 → 从首尾连续移除飞、丫、依、次、点、击、放、下、谈、百、了、工、亡、已、己 → 严格校验必须剩余四个汉字。不会固定删除前四字；校验失败时立即刷新验证码。';
+  note.textContent = matches
+    ? '从 y=100 开始匹配左右括号，匹配分数均须达到 0.85。括号内文字反色并补 6px 白边后送入 OCR，识别结果必须恰好为四个汉字。'
+    : '本记录未包含括号模板匹配信息。';
   section.appendChild(note);
   return section;
 }
@@ -491,7 +491,7 @@ function createDetectionStage(detection, original) {
 }
 
 function createCandidatesStage(details) {
-  const section = createPipelineStage(3, '逐个裁剪并进行旋转粗筛');
+  const section = createPipelineStage(3, '逐个裁剪并进行旋转识别');
   const assignments = details.finalAssignment?.assignments || [];
   const assignmentByCandidate = new Map(assignments.map(item => [item.candidateIndex, item]));
   const grid = document.createElement('div');
@@ -520,7 +520,7 @@ function createCandidatesStage(details) {
     if (assignment) {
       images.appendChild(createDebugImage(
         assignment.recognitionInputImageData,
-        `粗筛直接采用 ${assignment.bestAngle}° 旋转后的 OCR 模型输入图`
+        `${assignment.bestAngle}° 旋转后的 OCR 模型输入图`
       ));
     }
     card.appendChild(images);
@@ -541,7 +541,8 @@ function createCandidatesStage(details) {
   section.appendChild(grid);
   const note = document.createElement('p');
   note.className = 'pipeline-note';
-  note.textContent = '粗筛以 15° 步长遍历 0–345°，每个目标字取得的最高粗筛分数和对应角度会直接用于全局一对一匹配，不再执行精筛。分数是目标字符 logit 与 blank logit 的差值，不是概率；高亮行是最终采用的粗筛结果。';
+  const timings = details.timings || {};
+  note.textContent = `常规阶段以 30° 步长遍历 0°–330°，耗时 ${formatDuration(timings.regularStageMs)}。匹配存在歧义时，再补扫 15°–345°，耗时 ${formatDuration(timings.refinementStageMs)}。分数采用 Log-Softmax，不直接代表正确概率。`;
   section.appendChild(note);
   return section;
 }
@@ -551,7 +552,7 @@ function createScoreTable(candidate, assignment) {
   table.className = 'score-table';
   const head = document.createElement('thead');
   const headRow = document.createElement('tr');
-  for (const label of ['目标', '粗筛分数', '粗筛角度']) {
+  for (const label of ['目标', '最佳分数', '最佳角度']) {
     const cell = document.createElement('th');
     cell.textContent = label;
     headRow.appendChild(cell);
@@ -626,7 +627,9 @@ function createAssignmentStage(assignment, context) {
   section.appendChild(grid);
   const note = document.createElement('p');
   note.className = 'pipeline-note';
-  note.textContent = `总匹配分数：${formatScore(assignment.totalScore)}。当前页面点击 Y 偏移为 ${clickYOffset}px；上方同时列出模型识别中心与应用偏移后的实际源图点击坐标。`;
+  const margin = assignment.margin == null ? '' : `次优分数：${formatScore(assignment.secondBestScore)}；分差：${formatScore(assignment.margin)}。`;
+  const refinement = assignment.refinementTriggered == null ? '' : `15° 角度补扫${assignment.refinementTriggered ? '已执行' : '未执行'}。`;
+  note.textContent = `总匹配分数：${formatScore(assignment.totalScore)}。${margin}${refinement}当前页面点击 Y 偏移为 ${clickYOffset}px；上方同时列出模型识别中心与应用偏移后的实际源图点击坐标。`;
   section.appendChild(note);
   return section;
 }

@@ -12,6 +12,36 @@
   let charsetPromise = null;
   let ocrSessionPromise = null;
   let detSessionPromise = null;
+  let sourceCanvas = null;
+  let sourceCtx = null;
+  let destCanvas = null;
+  let destCtx = null;
+  let detCanvas = null;
+  let detCtx = null;
+  const detInputTensorData = new Float32Array(3 * 416 * 416);
+
+  function getCanvas(kind, width, height) {
+    if (kind === 'source') {
+      if (!sourceCanvas) {
+        sourceCanvas = document.createElement('canvas');
+        sourceCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (sourceCanvas.width !== width || sourceCanvas.height !== height) {
+        sourceCanvas.width = width;
+        sourceCanvas.height = height;
+      }
+      return { canvas: sourceCanvas, ctx: sourceCtx };
+    }
+    if (!destCanvas) {
+      destCanvas = document.createElement('canvas');
+      destCtx = destCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (destCanvas.width !== width || destCanvas.height !== height) {
+      destCanvas.width = width;
+      destCanvas.height = height;
+    }
+    return { canvas: destCanvas, ctx: destCtx };
+  }
 
   // Configure ONNX Runtime
   ort.env.wasm.wasmPaths = chrome.runtime.getURL('lib/');
@@ -90,24 +120,29 @@
     const targetHeight = 64;
     const targetWidth = Math.max(1, Math.round(origWidth * (targetHeight / origHeight)));
 
-    const resizedData = resizeImage(pixels, origWidth, origHeight, targetWidth, targetHeight);
     const inputTensorData = new Float32Array(targetWidth * targetHeight);
-
+    const channels = [0.299, 0.587, 0.114];
     for (let y = 0; y < targetHeight; y++) {
       for (let x = 0; x < targetWidth; x++) {
-        const idx = (y * targetWidth + x) * 4;
-        const r = resizedData[idx];
-        const g = resizedData[idx + 1];
-        const b = resizedData[idx + 2];
-
-        // Grayscale: 0.299R + 0.587G + 0.114B
-        const grayscale = r * 0.299 + g * 0.587 + b * 0.114;
-
-        // common_old.onnx is trained with grayscale pixels normalized to [0, 1].
-        // Centering them to [-1, 1] substantially reduces recognition accuracy,
-        // especially for the small coloured characters in click captchas.
-        const normalized = grayscale / 255.0;
-        inputTensorData[y * targetWidth + x] = normalized;
+        const srcX = x * origWidth / targetWidth;
+        const srcY = y * origHeight / targetHeight;
+        const x0 = Math.floor(srcX);
+        const y0 = Math.floor(srcY);
+        const x1 = Math.min(x0 + 1, origWidth - 1);
+        const y1 = Math.min(y0 + 1, origHeight - 1);
+        const fx = srcX - x0;
+        const fy = srcY - y0;
+        const i00 = (y0 * origWidth + x0) * 4;
+        const i01 = (y0 * origWidth + x1) * 4;
+        const i10 = (y1 * origWidth + x0) * 4;
+        const i11 = (y1 * origWidth + x1) * 4;
+        let gray = 0;
+        for (let c = 0; c < 3; c++) {
+          const top = pixels[i00 + c] + (pixels[i01 + c] - pixels[i00 + c]) * fx;
+          const bottom = pixels[i10 + c] + (pixels[i11 + c] - pixels[i10 + c]) * fx;
+          gray += Math.round(top + (bottom - top) * fy) * channels[c];
+        }
+        inputTensorData[y * targetWidth + x] = gray / 255;
       }
     }
 
@@ -115,22 +150,27 @@
     const inputName = sessionOcr.inputNames[0];
     const feeds = {};
     feeds[inputName] = inputTensor;
-    const results = await sessionOcr.run(feeds);
+    let results;
+    try {
+      results = await sessionOcr.run(feeds);
+    } finally {
+      inputTensor.dispose();
+    }
     const outputName = sessionOcr.outputNames.includes('387') ? '387' : sessionOcr.outputNames[0];
     const outputTensor = results[outputName];
     const outputData = outputTensor.data;
     const numClasses = charset.length;
     const seqLen = Math.floor(outputData.length / numClasses);
 
-    return { outputData, numClasses, seqLen };
+    return { outputTensor, outputData, numClasses, seqLen };
   }
 
   // --- Recognize the Chinese prompt in a course-selection click captcha ---
-  async function recognizeClickCaptchaPrompt(imageDataBase64, includeDebugDetails = false) {
-    const imageData = await decodeImage(imageDataBase64);
+  async function recognizeClickCaptchaPrompt(imageData, includeDebugDetails = false) {
     console.log(`[ONNX OCR] Click captcha prompt: ${imageData.width}x${imageData.height}`);
 
-    const { outputData, numClasses, seqLen } = await runOcrInference(imageData);
+    const { outputTensor, outputData, numClasses, seqLen } = await runOcrInference(imageData);
+    try {
     if (seqLen === 0) {
       return includeDebugDetails ? {
         modelDecodedResult: '',
@@ -186,6 +226,9 @@
       };
     }
     return cleaned;
+    } finally {
+      outputTensor.dispose();
+    }
   }
 
   // --- YOLO detection post-processing grids ---
@@ -259,48 +302,37 @@
     const targetW = Math.round(origWidth * ratio);
     const targetH = Math.round(origHeight * ratio);
 
-    const canvas = document.createElement('canvas');
-    canvas.width = 416;
-    canvas.height = 416;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = 'rgb(114, 114, 114)';
-    ctx.fillRect(0, 0, 416, 416);
-
-    const tempCanvas = document.createElement('canvas');
-    tempCanvas.width = origWidth;
-    tempCanvas.height = origHeight;
-    const tempCtx = tempCanvas.getContext('2d');
+    if (!detCanvas) {
+      detCanvas = document.createElement('canvas');
+      detCanvas.width = 416;
+      detCanvas.height = 416;
+      detCtx = detCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    detCtx.fillStyle = 'rgb(114, 114, 114)';
+    detCtx.fillRect(0, 0, 416, 416);
+    const { canvas: tempCanvas, ctx: tempCtx } = getCanvas('source', origWidth, origHeight);
     tempCtx.putImageData(imageData, 0, 0);
-
-    ctx.drawImage(tempCanvas, 0, 0, origWidth, origHeight, 0, 0, targetW, targetH);
-
-    const detImgData = ctx.getImageData(0, 0, 416, 416).data;
-
-    // Convert RGBA to BGR CHW Float32Array (0-255 range)
-    const inputTensorData = new Float32Array(3 * 416 * 416);
-    for (let c = 0; c < 3; c++) {
-      for (let y = 0; y < 416; y++) {
-        for (let x = 0; x < 416; x++) {
-          const srcIdx = (y * 416 + x) * 4;
-          const dstIdx = c * 416 * 416 + y * 416 + x;
-          if (c === 0) {
-            inputTensorData[dstIdx] = detImgData[srcIdx + 2]; // B
-          } else if (c === 1) {
-            inputTensorData[dstIdx] = detImgData[srcIdx + 1]; // G
-          } else {
-            inputTensorData[dstIdx] = detImgData[srcIdx];     // R
-          }
-        }
-      }
+    detCtx.drawImage(tempCanvas, 0, 0, origWidth, origHeight, 0, 0, targetW, targetH);
+    const detImgData = detCtx.getImageData(0, 0, 416, 416).data;
+    const plane = 416 * 416;
+    for (let i = 0, src = 0; i < plane; i++, src += 4) {
+      detInputTensorData[i] = detImgData[src + 2];
+      detInputTensorData[i + plane] = detImgData[src + 1];
+      detInputTensorData[i + 2 * plane] = detImgData[src];
     }
 
-    const inputTensor = new ort.Tensor('float32', inputTensorData, [1, 3, 416, 416]);
+    const inputTensor = new ort.Tensor('float32', detInputTensorData, [1, 3, 416, 416]);
 
     const inputName = sessionDet.inputNames[0];
     const feeds = {};
     feeds[inputName] = inputTensor;
 
-    const results = await sessionDet.run(feeds);
+    let results;
+    try {
+      results = await sessionDet.run(feeds);
+    } finally {
+      inputTensor.dispose();
+    }
     const outputName = sessionDet.outputNames[0];
     const outputTensor = results[outputName];
     const outputData = outputTensor.data;
@@ -308,6 +340,7 @@
     const colLen = outputTensor.dims[2];
     const numPredictions = outputTensor.dims[1]; // 3549
 
+    try {
     const { grids, strides } = getDetectionGridsAndStrides();
 
     const candidateBoxes = [];
@@ -354,23 +387,9 @@
     // Preserve score and class id for Debug mode. Callers that only need the
     // rectangle continue to destructure the first four values.
     return finalBoxes.map(box => box.slice());
-  }
-
-  // --- Crop a region from ImageData and return as Base64 ---
-  function cropImageToBase64(imageData, x, y, width, height) {
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-
-    const tempCanvas = document.createElement('canvas');
-    tempCanvas.width = imageData.width;
-    tempCanvas.height = imageData.height;
-    const tempCtx = tempCanvas.getContext('2d');
-    tempCtx.putImageData(imageData, 0, 0);
-
-    ctx.drawImage(tempCanvas, x, y, width, height, 0, 0, width, height);
-    return canvas.toDataURL('image/png');
+    } finally {
+      outputTensor.dispose();
+    }
   }
 
   function cropImageData(imageData, x1, y1, x2, y2) {
@@ -381,24 +400,16 @@
     const width = Math.max(1, right - left);
     const height = Math.max(1, bottom - top);
 
-    const source = document.createElement('canvas');
-    source.width = imageData.width;
-    source.height = imageData.height;
-    source.getContext('2d').putImageData(imageData, 0, 0);
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
+    const { canvas: source, ctx: sourceContext } = getCanvas('source', imageData.width, imageData.height);
+    sourceContext.putImageData(imageData, 0, 0);
+    const { ctx } = getCanvas('dest', width, height);
     ctx.drawImage(source, left, top, width, height, 0, 0, width, height);
     return ctx.getImageData(0, 0, width, height);
   }
 
   function imageDataToBase64(imageData) {
-    const canvas = document.createElement('canvas');
-    canvas.width = imageData.width;
-    canvas.height = imageData.height;
-    canvas.getContext('2d').putImageData(imageData, 0, 0);
+    const { canvas, ctx } = getCanvas('dest', imageData.width, imageData.height);
+    ctx.putImageData(imageData, 0, 0);
     return canvas.toDataURL('image/png');
   }
 
@@ -423,67 +434,149 @@
   function rotateImageData(imageData, angleDegrees) {
     if (angleDegrees % 360 === 0) return imageData;
 
-    const source = document.createElement('canvas');
-    source.width = imageData.width;
-    source.height = imageData.height;
-    source.getContext('2d').putImageData(imageData, 0, 0);
+    const { canvas: source, ctx: sourceContext } = getCanvas('source', imageData.width, imageData.height);
+    sourceContext.putImageData(imageData, 0, 0);
 
     const diagonal = Math.ceil(Math.sqrt(imageData.width ** 2 + imageData.height ** 2));
-    const canvas = document.createElement('canvas');
-    canvas.width = diagonal;
-    canvas.height = diagonal;
-    const ctx = canvas.getContext('2d');
+    const { ctx } = getCanvas('dest', diagonal, diagonal);
     const [r, g, b] = getImageBackgroundColor(imageData);
     ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
     ctx.fillRect(0, 0, diagonal, diagonal);
+    ctx.save();
     ctx.translate(diagonal / 2, diagonal / 2);
     ctx.rotate(angleDegrees * Math.PI / 180);
     ctx.drawImage(source, -imageData.width / 2, -imageData.height / 2);
+    ctx.restore();
     return ctx.getImageData(0, 0, diagonal, diagonal);
+  }
+
+  const LEFT_BRACKET = [
+    [1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 0],
+    [1, 1, 1, 1, 1, 0, 0],
+    [1, 1, 1, 1, 1, 0, 0],
+    [1, 1, 1, 1, 0, 0, 0],
+    [1, 1, 1, 1, 0, 0, 0],
+    [1, 1, 1, 1, 0, 0, 0],
+    [1, 1, 1, 1, 0, 0, 0],
+    [1, 1, 1, 1, 0, 0, 0],
+    [1, 1, 1, 1, 1, 0, 0],
+    [1, 1, 1, 1, 1, 0, 0],
+    [1, 1, 1, 1, 1, 1, 0],
+    [1, 1, 1, 1, 1, 1, 1]
+  ];
+  const TPL_L = [Array(9).fill(0), ...LEFT_BRACKET.map(row => [0, ...row.map(v => v * 255), 0]), Array(9).fill(0)];
+  const TPL_R = TPL_L.map(row => row.slice().reverse());
+
+  // Equivalent to OpenCV TM_CCOEFF_NORMED; constant image windows score zero.
+  function matchPromptTemplate(gray, width, height, template) {
+    const templateHeight = template.length;
+    const templateWidth = template[0].length;
+    const values = template.flat();
+    const count = values.length;
+    const mean = values.reduce((sum, value) => sum + value, 0) / count;
+    const centered = values.map(value => value - mean);
+    const templateVariance = centered.reduce((sum, value) => sum + value * value, 0);
+    let best = { score: -Infinity, x: 0, y: 0 };
+
+    for (let y = 0; y <= height - templateHeight; y++) {
+      for (let x = 0; x <= width - templateWidth; x++) {
+        let sum = 0;
+        let sumSquares = 0;
+        let numerator = 0;
+        for (let ty = 0; ty < templateHeight; ty++) {
+          for (let tx = 0; tx < templateWidth; tx++) {
+            const value = gray[(y + ty) * width + x + tx];
+            sum += value;
+            sumSquares += value * value;
+            numerator += value * centered[ty * templateWidth + tx];
+          }
+        }
+        const variance = Math.max(0, sumSquares - sum * sum / count);
+        const score = variance > 0
+          ? Math.max(-1, Math.min(1, numerator / Math.sqrt(variance * templateVariance)))
+          : 0;
+        if (score > best.score) best = { score, x, y };
+      }
+    }
+    return best;
+  }
+
+  function extractClickPrompt(imageData) {
+    const barY = 100;
+    const { width, height, data } = imageData;
+    const barHeight = height - barY;
+    if (width < TPL_L[0].length || barHeight < TPL_L.length) {
+      throw new Error('未定位到括号: 底部提示条尺寸不足');
+    }
+    const gray = new Uint8Array(width * barHeight);
+    for (let i = 0; i < gray.length; i++) {
+      const offset = (barY * width + i) * 4;
+      gray[i] = Math.round(data[offset] * 0.299 + data[offset + 1] * 0.587 + data[offset + 2] * 0.114);
+    }
+    const left = matchPromptTemplate(gray, width, barHeight, TPL_L);
+    const right = matchPromptTemplate(gray, width, barHeight, TPL_R);
+    const xStart = left.x + TPL_L[0].length;
+    const xEnd = right.x;
+    if (left.score < 0.85 || right.score < 0.85 || xStart >= xEnd) {
+      throw new Error(`未定位到括号: L=${left.score.toFixed(2)}, R=${right.score.toFixed(2)}`);
+    }
+
+    const padding = 6;
+    const innerWidth = xEnd - xStart;
+    const input = new ImageData(innerWidth + padding * 2, barHeight + padding * 2);
+    input.data.fill(255);
+    for (let y = 0; y < barHeight; y++) {
+      for (let x = 0; x < innerWidth; x++) {
+        const value = 255 - gray[y * width + xStart + x];
+        const offset = ((y + padding) * input.width + x + padding) * 4;
+        input.data[offset] = value;
+        input.data[offset + 1] = value;
+        input.data[offset + 2] = value;
+      }
+    }
+    return {
+      imageData: input,
+      crop: { x: xStart, y: barY, width: innerWidth, height: barHeight },
+      bracketMatches: { left, right },
+      padding
+    };
   }
 
   function cleanClickTargetText(ocrText) {
     const isHanCharacter = char => /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u.test(char);
-    const edgeArtifacts = new Set([
-      '飞', '丫', '依', '次', '点', '击', '放', '下', '谈', '百', '了', '工', '亡',
-      '已', '己'
-    ]);
     const chineseCharacters = Array.from(ocrText || '').filter(isHanCharacter);
-    const remainingCharacters = chineseCharacters.slice();
-    const removedLeadingArtifacts = [];
-    const removedTrailingArtifacts = [];
-
-    // Remove prompt characters and common bracket OCR artifacts only while
-    // they appear at either edge. Characters inside the payload are retained.
-    while (remainingCharacters.length > 0 && edgeArtifacts.has(remainingCharacters[0])) {
-      removedLeadingArtifacts.push(remainingCharacters.shift());
-    }
-    while (remainingCharacters.length > 0 && edgeArtifacts.has(remainingCharacters.at(-1))) {
-      removedTrailingArtifacts.unshift(remainingCharacters.pop());
-    }
-
-    const targets = remainingCharacters.join('');
+    const targets = chineseCharacters.join('');
     return {
-      chineseOnlyText: chineseCharacters.join(''),
-      removedLeadingArtifacts,
-      removedTrailingArtifacts,
-      afterEdgeCleanup: targets,
+      chineseOnlyText: targets,
       targets,
-      targetCount: remainingCharacters.length,
-      isValid: remainingCharacters.length === 4
+      targetCount: chineseCharacters.length,
+      isValid: chineseCharacters.length === 4
     };
   }
 
   function scoreTargetsFromOutput(outputData, numClasses, seqLen, targetIndices) {
-    return targetIndices.map(targetIndex => {
-      let bestScore = -Infinity;
-      for (let step = 0; step < seqLen; step++) {
-        const base = step * numClasses;
-        const score = outputData[base + targetIndex] - outputData[base];
-        if (score > bestScore) bestScore = score;
+    const bestScores = targetIndices.map(() => -Infinity);
+    for (let step = 0; step < seqLen; step++) {
+      const base = step * numClasses;
+      const blank = outputData[base];
+      if (targetIndices.every((index, i) => outputData[base + index] - blank <= bestScores[i])) continue;
+      let max = blank;
+      for (let c = 1; c < numClasses; c++) {
+        if (outputData[base + c] > max) max = outputData[base + c];
       }
-      return bestScore;
-    });
+      if (targetIndices.every((index, i) => outputData[base + index] - max <= bestScores[i])) continue;
+      let sum = 0;
+      const cutoff = max - 16;
+      for (let c = 0; c < numClasses; c++) {
+        if (outputData[base + c] > cutoff) sum += Math.exp(outputData[base + c] - max);
+      }
+      const denominator = max + Math.log(sum);
+      for (let i = 0; i < targetIndices.length; i++) {
+        bestScores[i] = Math.max(bestScores[i], outputData[base + targetIndices[i]] - denominator);
+      }
+    }
+    return bestScores;
   }
 
   async function scoreRotatedCandidateSerial(candidateImage, targetIndices, angles) {
@@ -493,12 +586,17 @@
     for (const angle of angles) {
       const rotated = rotateImageData(candidateImage, angle);
       const inference = await runOcrInference(rotated);
-      const scores = scoreTargetsFromOutput(
-        inference.outputData,
-        inference.numClasses,
-        inference.seqLen,
-        targetIndices
-      );
+      let scores;
+      try {
+        scores = scoreTargetsFromOutput(
+          inference.outputData,
+          inference.numClasses,
+          inference.seqLen,
+          targetIndices
+        );
+      } finally {
+        inference.outputTensor.dispose();
+      }
       for (let targetIndex = 0; targetIndex < scores.length; targetIndex++) {
         if (scores[targetIndex] > bestScores[targetIndex]) {
           bestScores[targetIndex] = scores[targetIndex];
@@ -516,11 +614,15 @@
 
   function findBestTargetAssignment(candidates, targetCount) {
     let best = null;
+    let secondBestScore = -Infinity;
 
     function search(targetIndex, usedBoxes, assignments, score) {
       if (targetIndex === targetCount) {
         if (!best || score > best.score) {
+          if (best) secondBestScore = best.score;
           best = { score, assignments: assignments.slice() };
+        } else if (score > secondBestScore) {
+          secondBestScore = score;
         }
         return;
       }
@@ -541,6 +643,7 @@
     }
 
     search(0, new Set(), [], 0);
+    if (best) best.margin = best.score - secondBestScore;
     return best;
   }
 
@@ -561,10 +664,10 @@
         promptOcr: {
           model: 'models/common_old.onnx',
           charset: 'models/charset_old.json',
-          input: '底部 28% 提示条裁剪图',
-          preprocessing: '等比缩放到高度 64，灰度化，像素归一化到 [0,1]',
+          input: '从 y=100 开始的提示条中匹配括号，裁出括号内文字',
+          preprocessing: '灰度括号模板匹配阈值为 0.85，裁剪后反色并补 6px 白边，等比缩放到高度 64，像素归一化到 [0,1]',
           decoding: 'CTC 去重与去 blank，仅保留中文字符',
-          targetCleaning: '仅保留汉字；从首尾连续移除飞/丫/依/次/点/击/放/下/谈/百/了/工/亡/已/己；必须恰好剩余四字'
+          targetCleaning: '仅保留汉字，必须恰好为四字'
         },
         targetDetection: {
           model: 'models/common_det.onnx',
@@ -576,9 +679,10 @@
         candidateRecognition: {
           cropPaddingRatio: 0.15,
           minimumPaddingPx: 2,
-          coarseAngles: '0°–345°，步长 15°',
-          scoreDefinition: '目标字符 logit 减去 blank logit',
-          assignment: '所有目标字与候选框的最高总分一对一匹配'
+          coarseAngles: '0°–330°，步长 30°',
+          scoreDefinition: '目标字符在全部类别上的 Log-Softmax 分数',
+          assignment: '所有目标字与候选框的最高总分一对一匹配，并记录次优分差',
+          refinement: '先扫描 0°–330°、步长 30°；歧义时补扫 15°–345°、步长 30°'
         }
       }
     } : null;
@@ -599,19 +703,19 @@
 
       console.log(`[ONNX Click] Captcha image decoded: ${origWidth}x${origHeight}`);
 
-      // 2. Crop the bottom bar (prompt text)
-      // The black bar is at the bottom. Typically bottom 28% of the image.
+      // 2. Locate the brackets and prepare only the enclosed prompt text.
       currentStage = '目标文字识别';
       if (debugDetails) debugDetails.stage = currentStage;
       const promptStartedAt = performance.now();
-      const barHeight = Math.round(origHeight * 0.28);
-      const barY = origHeight - barHeight;
-      const barBase64 = cropImageToBase64(imageData, 0, barY, origWidth, barHeight);
+      const prompt = extractClickPrompt(imageData);
+      const barY = prompt.crop.y;
+      const promptBase64 = captureDebug ? imageDataToBase64(prompt.imageData) : null;
       if (debugDetails) {
         debugDetails.promptRecognition = {
-          inputImageData: barBase64,
-          crop: { x: 0, y: barY, width: origWidth, height: barHeight },
-          cropRatio: 0.28,
+          inputImageData: promptBase64,
+          crop: prompt.crop,
+          bracketMatches: prompt.bracketMatches,
+          padding: prompt.padding,
           modelDecodedResult: null,
           cleanedOcrResult: null,
           sequenceLength: null,
@@ -623,8 +727,8 @@
         };
       }
 
-      // 3. Solve OCR on the exact bottom-bar crop to get prompt characters.
-      const promptOcrOutput = await recognizeClickCaptchaPrompt(barBase64, captureDebug);
+      // 3. Recognize the inverted and padded text inside the brackets.
+      const promptOcrOutput = await recognizeClickCaptchaPrompt(prompt.imageData, captureDebug);
       const cleanedOcrText = captureDebug
         ? promptOcrOutput.cleanedResult
         : promptOcrOutput;
@@ -691,7 +795,7 @@
       if (debugDetails) debugDetails.stage = currentStage;
       const scoringStartedAt = performance.now();
       const coarseAngles = [];
-      for (let angle = 0; angle < 360; angle += 15) coarseAngles.push(angle);
+      for (let angle = 0; angle < 360; angle += 30) coarseAngles.push(angle);
       const rotationCandidates = [];
 
       for (let candidateIndex = 0; candidateIndex < mainBoxes.length; candidateIndex++) {
@@ -725,7 +829,7 @@
           cropImageData: imageDataToBase64(candidateImage),
           cropWidth: candidateImage.width,
           cropHeight: candidateImage.height,
-          coarseAngleStep: 15,
+          coarseAngleStep: 30,
           coarseResults: null,
           durationMs: null,
           status: '粗筛识别中'
@@ -758,9 +862,10 @@
             )
           }));
           debugCandidate.durationMs = Math.round((performance.now() - candidateStartedAt) * 10) / 10;
-          debugCandidate.status = '粗筛完成，直接用于全局匹配';
+          debugCandidate.status = '常规角度扫描完成';
         }
         rotationCandidates.push({
+          image: candidateImage,
           scores: rotationScores.scores,
           angles: rotationScores.angles,
           center: {
@@ -780,18 +885,56 @@
       if (!rotationAssignment) {
         throw new Error(`无法为目标字符建立一一匹配: ${targets}`);
       }
+      let finalMatch = rotationAssignment;
+      if (debugDetails) {
+        debugDetails.timings.regularStageMs = Math.round((performance.now() - scoringStartedAt) * 10) / 10;
+      }
+      const needsRefinement = finalMatch.margin < 2 || finalMatch.assignments.some(
+        (boxIndex, targetIndex) => rotationCandidates[boxIndex].scores[targetIndex] < -3
+      );
+      if (needsRefinement) {
+        currentStage = '歧义角度补扫';
+        if (debugDetails) debugDetails.stage = currentStage;
+        const refinementStartedAt = performance.now();
+        const extraAngles = [];
+        for (let angle = 15; angle < 360; angle += 30) extraAngles.push(angle);
+        for (let candidateIndex = 0; candidateIndex < rotationCandidates.length; candidateIndex++) {
+          const candidate = rotationCandidates[candidateIndex];
+          const extra = await scoreRotatedCandidate(candidate.image, targetIndices, extraAngles);
+          for (let targetIndex = 0; targetIndex < targets.length; targetIndex++) {
+            if (extra.scores[targetIndex] > candidate.scores[targetIndex]) {
+              candidate.scores[targetIndex] = extra.scores[targetIndex];
+              candidate.angles[targetIndex] = extra.angles[targetIndex];
+              if (debugDetails) {
+                const result = debugDetails.candidates[candidateIndex].coarseResults[targetIndex];
+                result.score = extra.scores[targetIndex];
+                result.bestAngle = extra.angles[targetIndex];
+                result.bestInputImageData = imageDataToBase64(rotateImageData(candidate.image, extra.angles[targetIndex]));
+              }
+            }
+          }
+          if (debugDetails) debugDetails.candidates[candidateIndex].status = '歧义角度补扫完成';
+        }
+        finalMatch = findBestTargetAssignment(rotationCandidates, targets.length);
+        if (debugDetails) debugDetails.timings.refinementStageMs = Math.round((performance.now() - refinementStartedAt) * 10) / 10;
+      } else if (debugDetails) {
+        debugDetails.timings.refinementStageMs = 0;
+      }
+      if (debugDetails) debugDetails.timings.refinementTriggered = needsRefinement;
+      currentStage = '全局一对一匹配';
+      if (debugDetails) debugDetails.stage = currentStage;
 
-      const assignedScores = rotationAssignment.assignments.map(
+      const assignedScores = finalMatch.assignments.map(
         (boxIndex, targetIndex) => rotationCandidates[boxIndex].scores[targetIndex]
       );
-      const scoreSummary = rotationAssignment.assignments.map((boxIndex, targetIndex) => {
+      const scoreSummary = finalMatch.assignments.map((boxIndex, targetIndex) => {
         const candidate = rotationCandidates[boxIndex];
         return `${targets[targetIndex]}@(${candidate.center.x},${candidate.center.y})`
           + `=${candidate.scores[targetIndex].toFixed(2)}/${candidate.angles[targetIndex]}°`;
       }).join(`, `);
       console.log(`[ONNX Click] Rotation-aware assignment: ${scoreSummary}`);
 
-      const assignments = rotationAssignment.assignments.map((boxIndex, targetIndex) => {
+      const assignments = finalMatch.assignments.map((boxIndex, targetIndex) => {
         const candidate = rotationCandidates[boxIndex];
         const angle = candidate.angles[targetIndex];
         return {
@@ -808,7 +951,10 @@
       });
       if (debugDetails) {
         debugDetails.finalAssignment = {
-          totalScore: rotationAssignment.score,
+          totalScore: finalMatch.score,
+          secondBestScore: finalMatch.score - finalMatch.margin,
+          margin: finalMatch.margin,
+          refinementTriggered: needsRefinement,
           scoreSummary,
           assignments,
           clickCoordinates: assignments.map(assignment => assignment.center)
@@ -855,44 +1001,6 @@
       img.onerror = reject;
       img.src = base64Data;
     });
-  }
-
-  // --- Bilinear interpolation resize ---
-  function resizeImage(srcPixels, srcW, srcH, dstW, dstH) {
-    const dst = new Uint8ClampedArray(dstW * dstH * 4);
-
-    const xRatio = srcW / dstW;
-    const yRatio = srcH / dstH;
-
-    for (let y = 0; y < dstH; y++) {
-      for (let x = 0; x < dstW; x++) {
-        const srcX = x * xRatio;
-        const srcY = y * yRatio;
-
-        const x0 = Math.floor(srcX);
-        const y0 = Math.floor(srcY);
-        const x1 = Math.min(x0 + 1, srcW - 1);
-        const y1 = Math.min(y0 + 1, srcH - 1);
-
-        const xLerp = srcX - x0;
-        const yLerp = srcY - y0;
-
-        const dstIdx = (y * dstW + x) * 4;
-
-        for (let c = 0; c < 4; c++) {
-          const topLeft = srcPixels[(y0 * srcW + x0) * 4 + c];
-          const topRight = srcPixels[(y0 * srcW + x1) * 4 + c];
-          const bottomLeft = srcPixels[(y1 * srcW + x0) * 4 + c];
-          const bottomRight = srcPixels[(y1 * srcW + x1) * 4 + c];
-
-          const top = topLeft + (topRight - topLeft) * xLerp;
-          const bottom = bottomLeft + (bottomRight - bottomLeft) * xLerp;
-          dst[dstIdx + c] = Math.round(top + (bottom - top) * yLerp);
-        }
-      }
-    }
-
-    return dst;
   }
 
   // --- Message listener ---
