@@ -8,29 +8,6 @@
 
   const log = contentLog;
 
-  function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
-
-
-  function getLoginErrorText() {
-    const errorTip = document.querySelector('.login-main #showErrorTip');
-    return errorTip ? errorTip.textContent.trim() : '';
-  }
-
-  async function waitForLoginOutcome(timeoutMs = 5000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (!window.location.href.includes('authserver/login')) {
-        return { success: true };
-      }
-      const errorText = getLoginErrorText();
-      if (errorText) return { errorText };
-      await sleep(100);
-    }
-    return { timedOut: true };
-  }
-
   function isElementVisible(element) {
     if (!element || !element.isConnected) return false;
     const style = window.getComputedStyle(element);
@@ -223,7 +200,7 @@
 
   async function loadSliderTrajectory() {
     const filename = pickSliderTrajectoryFile();
-    const response = await fetch(chrome.runtime.getURL(`recordings/${filename}`));
+    const response = await fetch(chrome.runtime.getURL(`recordings/${filename}`), { signal: lifetime.signal });
     if (!response.ok) throw new Error(`Unable to load slider trajectory ${filename}`);
 
     const points = (await response.json()).filter(point =>
@@ -245,23 +222,15 @@
   }
 
   async function recordSliderDebugAttempt(payload) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const response = await chrome.runtime.sendMessage({
-          action: 'recordSliderCaptchaDebug',
-          ...payload
-        });
-        if (response?.error) throw new Error(response.error);
-        return true;
-      } catch (error) {
-        if (attempt === 2) {
-          console.error('[NJU Auto Auth][debug] Failed to record slider attempt:', error);
-          return false;
-        }
-        await sleep(25);
-      }
+    try {
+      const response = await chrome.runtime.sendMessage({
+        action: 'recordSliderCaptchaDebug', taskId: context.taskId, ...payload
+      });
+      if (response?.ok === true || response?.skipped) return;
+      throw new Error(response?.error || '后台未确认写入');
+    } catch (error) {
+      log('调试记录保存失败，' + error.message, 'warn');
     }
-    return false;
   }
 
   function scaleSliderTrajectory(points, dragDistance, sliderTravel) {
@@ -320,6 +289,7 @@
     const trajectory = scaled.points;
     const trajectoryLoadAndScaleMs = performance.now() - trajectoryLoadStartedAt;
 
+    lifetime.check();
     slider.dispatchEvent(new MouseEvent('mousedown', {
       bubbles: true, cancelable: true, clientX: startX, clientY: startY, buttons: 1
     }));
@@ -332,32 +302,29 @@
     // Each animation frame dispatches due points with a safety cap, leaving the
     // browser one rendering opportunity per frame and avoiding catch-up bursts.
     const playbackStartedAt = performance.now();
-    await new Promise(resolve => {
-      let lastDispatchedIndex = 0;
-      const playFrame = now => {
-        const elapsed = now - playbackStartedAt;
-        const targetIndex = Math.min(
-          trajectory.length - 1,
-          lastDispatchedIndex + sliderTrajectoryMaxPointsPerFrame,
-          Math.floor(elapsed / sliderTrajectoryIntervalMs)
-        );
-        while (lastDispatchedIndex < targetIndex) {
-          lastDispatchedIndex += 1;
-          const point = trajectory[lastDispatchedIndex];
-          document.dispatchEvent(new MouseEvent('mousemove', {
-            bubbles: true,
-            cancelable: true,
-            clientX: startX + point.x,
-            clientY: startY + point.y,
-            buttons: 1
-          }));
-        }
-        if (lastDispatchedIndex < trajectory.length - 1) requestAnimationFrame(playFrame);
-        else resolve();
-      };
-      requestAnimationFrame(playFrame);
+    let lastDispatchedIndex = 0;
+    await lifetime.waitForFrames(now => {
+      const elapsed = now - playbackStartedAt;
+      const targetIndex = Math.min(
+        trajectory.length - 1,
+        lastDispatchedIndex + sliderTrajectoryMaxPointsPerFrame,
+        Math.floor(elapsed / sliderTrajectoryIntervalMs)
+      );
+      while (lastDispatchedIndex < targetIndex) {
+        lastDispatchedIndex += 1;
+        const point = trajectory[lastDispatchedIndex];
+        document.dispatchEvent(new MouseEvent('mousemove', {
+          bubbles: true,
+          cancelable: true,
+          clientX: startX + point.x,
+          clientY: startY + point.y,
+          buttons: 1
+        }));
+      }
+      return lastDispatchedIndex >= trajectory.length - 1;
     });
 
+    lifetime.check();
     const finalPoint = trajectory.at(-1);
     document.dispatchEvent(new MouseEvent('mouseup', {
       bubbles: true,
@@ -393,78 +360,64 @@
     };
   }
 
+  function createAttemptRecord(sessionId, attempt, maxAttempts) {
+    const started = performance.now();
+    const details = {
+      schemaVersion: 2, stage: '等待滑块画布', timings: {},
+      outcome: { type: 'unknown', message: '尚未得到校验结果' }
+    };
+    const record = {
+      sessionId, recordId: sessionId ? crypto.randomUUID() : null, startedAt: Date.now(),
+      context: { attempt, maxAttempts }, debugDetails: details
+    };
+    async function write(status, error = '') {
+      if (!sessionId) return;
+      details.timings.totalAttemptMs = performance.now() - started;
+      const trajectory = details.trajectory;
+      const result = trajectory ? {
+        targetLeft: details.detection.targetLeft, dragDistance: trajectory.dragDistance,
+        trajectoryFile: trajectory.filename, pointCount: trajectory.rawPointCount, outcome: details.outcome.type
+      } : null;
+      await recordSliderDebugAttempt({ ...record, status, result, error });
+    }
+    return { record, details, write };
+  }
+
+  function captureAttempt(record, elements) {
+    const start = performance.now();
+    const { backgroundCanvas, blockCanvas, sliderContainer } = elements;
+    function dimensions(canvas) {
+      const rect = canvas.getBoundingClientRect();
+      return { width: canvas.width, height: canvas.height, cssWidth: rect.width, cssHeight: rect.height };
+    }
+    record.imageData = captureSliderCanvas(backgroundCanvas) || '';
+    record.debugDetails.canvas = {
+      background: dimensions(backgroundCanvas),
+      block: { ...dimensions(blockCanvas), imageData: captureSliderCanvas(blockCanvas) },
+      sliderContainerWidth: sliderContainer.getBoundingClientRect().width
+    };
+    record.debugDetails.timings.canvasCaptureMs = performance.now() - start;
+  }
+
   async function solveSliderCaptcha(maxAttempts = 5) {
     const debugState = await chrome.storage.local.get(['nju_debug_mode', 'nju_debug_session_id']);
-    const sliderDebugEnabled = debugState.nju_debug_mode === true;
+    const sessionId = debugState.nju_debug_mode && debugState.nju_debug_session_id;
     let previousChallengeFingerprint = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const attemptStartedAt = Date.now();
-      const performanceStartedAt = performance.now();
-      const timings = {};
-      let elements = null;
-      let challengeFingerprint = null;
-      let imageData = '';
-      let canvasDetails = null;
-      let targetLeft = null;
-      let detectionAlgorithmDetails = {};
-      let trajectoryDetails = null;
-      let stage = '等待滑块画布';
-      let outcome = { type: 'unknown', message: '尚未得到校验结果' };
-      const debugRecordId = sliderDebugEnabled ? crypto.randomUUID() : null;
-      let debugFinalized = false;
-
-      const writeDebugRecord = async (status, error = '') => {
-        if (!sliderDebugEnabled || debugFinalized) return;
-        timings.totalAttemptMs = performance.now() - performanceStartedAt;
-        const saved = await recordSliderDebugAttempt({
-          recordId: debugRecordId,
-          sessionId: debugState.nju_debug_session_id,
-          status,
-          imageData,
-          result: status === 'success' ? {
-            targetLeft,
-            dragDistance: trajectoryDetails?.dragDistance,
-            trajectoryFile: trajectoryDetails?.filename,
-            pointCount: trajectoryDetails?.rawPointCount,
-            outcome: outcome.type
-          } : null,
-          error,
-          startedAt: attemptStartedAt,
-          context: {
-            attempt,
-            maxAttempts,
-            challengeFingerprint
-          },
-          debugDetails: {
-            schemaVersion: 1,
-            stage,
-            canvas: canvasDetails,
-            detection: targetLeft == null ? null : {
-              ...detectionAlgorithmDetails,
-              targetLeft,
-              correction: trajectoryDetails?.correction ?? 0,
-              dragDistance: trajectoryDetails?.dragDistance,
-              sliderTravel: trajectoryDetails?.sliderTravel
-            },
-            trajectory: trajectoryDetails,
-            timings,
-            outcome
-          }
-        });
-        if (saved && status !== 'pending') debugFinalized = true;
-      };
-
+      lifetime.check();
+      const { record, details, write } = createAttemptRecord(sessionId, attempt, maxAttempts);
+      const { timings } = details;
       try {
         log(`Starting slider attempt ${attempt}...`);
         const elementsStartedAt = performance.now();
-        elements = await waitForSliderElements(5000);
+        let elements = await waitForSliderElements(5000);
         timings.elementsReadyMs = performance.now() - elementsStartedAt;
         if (!elements) throw new Error('Timed out while loading slider captcha');
 
-        challengeFingerprint = getSliderChallengeFingerprint(elements);
+        let challengeFingerprint = getSliderChallengeFingerprint(elements);
         if (previousChallengeFingerprint && challengeFingerprint === previousChallengeFingerprint) {
-          stage = '等待新验证码';
+          details.stage = '等待新验证码';
           const duplicateWaitStartedAt = performance.now();
           const refreshed = await waitForSliderChallengeRefresh(
             previousChallengeFingerprint,
@@ -481,92 +434,47 @@
         }
         previousChallengeFingerprint = challengeFingerprint;
 
-        if (sliderDebugEnabled) {
-          const captureStartedAt = performance.now();
-          const backgroundRect = elements.backgroundCanvas.getBoundingClientRect();
-          const blockRect = elements.blockCanvas.getBoundingClientRect();
-          imageData = captureSliderCanvas(elements.backgroundCanvas) || '';
-          canvasDetails = {
-            background: {
-              width: elements.backgroundCanvas.width,
-              height: elements.backgroundCanvas.height,
-              cssWidth: backgroundRect.width,
-              cssHeight: backgroundRect.height
-            },
-            block: {
-              width: elements.blockCanvas.width,
-              height: elements.blockCanvas.height,
-              cssWidth: blockRect.width,
-              cssHeight: blockRect.height,
-              imageData: captureSliderCanvas(elements.blockCanvas)
-            },
-            sliderContainerWidth: elements.sliderContainer.getBoundingClientRect().width
-          };
-          timings.canvasCaptureMs = performance.now() - captureStartedAt;
-        }
+        record.context.challengeFingerprint = challengeFingerprint;
+        if (sessionId) captureAttempt(record, elements);
 
-        stage = '定位拼图缺口';
+        details.stage = '定位拼图缺口';
+        const detectionAlgorithmDetails = {};
         const detectionStartedAt = performance.now();
-        targetLeft = findSliderTarget(
-          elements,
-          sliderDebugEnabled ? detectionAlgorithmDetails : null
-        );
+        const targetLeft = findSliderTarget(elements, sessionId ? detectionAlgorithmDetails : null);
+        details.detection = { ...detectionAlgorithmDetails, targetLeft };
         timings.targetDetectionMs = performance.now() - detectionStartedAt;
         log(`Slider target located at ${targetLeft}px`);
 
-        stage = '加载并播放轨迹';
-        trajectoryDetails = await dragSlider(elements, targetLeft, attempt);
+        details.stage = '加载并播放轨迹';
+        const trajectoryDetails = await dragSlider(elements, targetLeft, attempt);
+        details.trajectory = trajectoryDetails;
+        const { correction, dragDistance, sliderTravel } = trajectoryDetails;
+        Object.assign(details.detection, { correction, dragDistance, sliderTravel });
         timings.trajectoryLoadAndScaleMs = trajectoryDetails.trajectoryLoadAndScaleMs;
         timings.trajectoryPlaybackMs = trajectoryDetails.actualPlaybackDurationMs;
 
-        stage = '滑动已完成';
-        outcome = { type: 'dispatched', message: 'mouseup 已派发，等待校验结果' };
-        await writeDebugRecord('pending');
-
-        stage = '等待滑块校验结果';
+        details.stage = '等待滑块校验结果';
+        details.outcome = { type: 'dispatched', message: '已提交滑块，等待校验结果' };
+        await write('pending');
         const verificationStartedAt = performance.now();
-        const deadline = Date.now() + 2500;
-        while (Date.now() < deadline) {
-          if (!window.location.href.includes('authserver/login')) {
-            timings.verificationWaitMs = performance.now() - verificationStartedAt;
-            stage = '校验成功';
-            outcome = { type: 'redirect', message: '页面已离开统一身份认证登录页' };
-            await writeDebugRecord('success');
-            return true;
-          }
-          if (elements.sliderContainer.classList.contains('sliderContainer_success')) {
-            timings.verificationWaitMs = performance.now() - verificationStartedAt;
-            stage = '校验成功';
-            outcome = { type: 'success-class', message: '检测到 sliderContainer_success' };
-            await writeDebugRecord('success');
-            log('Slider verified; waiting for login submission...');
-            const loginOutcome = await waitForLoginOutcome(6000);
-            if (loginOutcome.success) return true;
-            if (loginOutcome.errorText) throw new Error(`Login failed: ${loginOutcome.errorText}`);
-            if (!document.querySelector('#sliderCaptchaDiv .sliderContainer')) return true;
-            break;
-          }
-          if (elements.sliderContainer.classList.contains('sliderContainer_fail')) {
-            timings.verificationWaitMs = performance.now() - verificationStartedAt;
-            stage = '校验失败';
-            outcome = { type: 'failure-class', message: '检测到 sliderContainer_fail' };
-            break;
-          }
-          const errorText = getLoginErrorText();
-          if (errorText) throw new Error(`Login failed: ${errorText}`);
-          await sleep(100);
+        details.outcome = await waitForVerification(elements.sliderContainer);
+        timings.verificationWaitMs = performance.now() - verificationStartedAt;
+        if (details.outcome.type === 'redirect') return;
+        if (details.outcome.type === 'success-class') {
+          details.stage = '等待登录结果';
+          await write('pending');
+          return 'verified';
         }
-
-        if (timings.verificationWaitMs == null) {
-          timings.verificationWaitMs = performance.now() - verificationStartedAt;
-          stage = '校验超时';
-          outcome = { type: 'timeout', message: '2.5 秒内未观察到成功或失败状态' };
+        if (details.outcome.type === 'timeout') {
+          throw Object.assign(new Error(details.outcome.message), { unconfirmed: true });
         }
-        await writeDebugRecord('error', outcome.message);
+        details.stage = '校验失败';
+        await write('error', details.outcome.message);
       } catch (error) {
-        stage = stage === '校验成功' ? stage : '执行异常';
-        outcome = { type: 'exception', message: error.message || String(error) };
-        await writeDebugRecord('error', outcome.message);
+        if (lifetime.leaving) return;
+        details.stage = lifetime.signal.aborted ? '任务已取消' : '操作未完成';
+        if (!error.unconfirmed) details.outcome = { type: 'exception', message: error.message };
+        await write('pending');
         throw error;
       }
 
@@ -586,48 +494,37 @@
 
     const deadline = Date.now() + 6000;
     while (Date.now() < deadline) {
-      if (!window.location.href.includes('authserver/login')) return true;
+      if (leftLoginPage()) return;
       if (getSliderElements()) {
         log('Slider captcha appeared after submit; solving...');
-        return solveSliderCaptcha();
+        if (await solveSliderCaptcha() === 'verified') await waitForLoginOutcome();
+        return;
       }
       const errorText = getLoginErrorText();
       if (errorText) throw new Error(`Login failed: ${errorText}`);
       await sleep(100);
     }
-    throw new Error('Slider captcha did not appear after submission');
+    throw Object.assign(new Error('未能确认登录结果'), { unconfirmed: true });
   }
 
   const context = await chrome.runtime.sendMessage({ action: 'loginContext' }).catch(() => null);
   if (!context?.allowed) return;
-  const isPending = Boolean(context.taskId);
-  const data = await chrome.storage.local.get(['nju_username', 'nju_password']);
-
-  const username = data.nju_username;
-  const password = data.nju_password;
-
-  if (!username || !password) {
-    if (isPending) {
-      log('用户名或密码未配置', 'error');
-      notifyLoginResult(false, '用户名或密码未配置');
-    }
-    // If it's a page-visit trigger, silently skip — user hasn't configured credentials
-    return;
-  }
-
-  if (!isPending) {
-    log('检测到用户打开了登录页面，自动登录已启用，开始自动填充...');
-  } else {
-    log('内容脚本已注入，开始自动登录流程...');
-  }
-
+  const lifetime = createLoginObserver(context);
+  const { sleep, leftLoginPage, getLoginErrorText, waitForVerification, waitForLoginOutcome } = lifetime;
   try {
-    await performAutoLogin(username, password);
-  } catch (err) {
-    log(`自动登录异常: ${err.message}`, 'error');
-    if (isPending) {
-      notifyLoginResult(false, err.message);
-    }
+    const data = await chrome.storage.local.get(['nju_username', 'nju_password']);
+    lifetime.check();
+    if (!data.nju_username || !data.nju_password) throw new Error('用户名或密码未配置');
+    await performAutoLogin(data.nju_username, data.nju_password);
+  } catch (error) {
+    if (lifetime.leaving) return;
+    log('自动登录未完成，' + error.message, 'error');
+    await chrome.runtime.sendMessage({
+      action: 'loginComplete', success: false, taskId: context.taskId,
+      message: redactText(error.message), unconfirmed: !!error.unconfirmed || lifetime.signal.aborted
+    }).catch(() => {});
+  } finally {
+    lifetime.dispose();
   }
 
   // =============================================
@@ -636,20 +533,25 @@
   async function performAutoLogin(username, password) {
     // Step 1: Wait for the login container to exist
     log('等待登录容器加载...');
-    const loginViewDiv = await waitForElement('#loginViewDiv');
+    const options = { signal: lifetime.signal };
+    const loginViewDiv = await waitForElement('#loginViewDiv', 10000, document.body, options);
+    lifetime.check();
 
     // Check if password login is already active
     let usernameField = loginViewDiv.querySelector('.m-account #username');
     if (!usernameField) {
       // Need to switch to password login tab
       log('切换到账号登录标签...');
-      const pwdLoginLink = await waitForElement('#userNameLogin_a', 5000).catch(() => null);
+      const pwdLoginLink = await waitForElement('#userNameLogin_a', 5000, document.body, options).catch(() => null);
+      lifetime.check();
       if (pwdLoginLink) {
         pwdLoginLink.click();
         // Wait for the form to appear inside loginViewDiv
         try {
-          usernameField = await waitForElement('#username', 3000, loginViewDiv);
-        } catch(e) {}
+          usernameField = await waitForElement('#username', 3000, loginViewDiv, options);
+        } catch {
+          lifetime.check();
+        }
       }
 
       if (!usernameField) {
@@ -681,8 +583,6 @@
 
     // Step 4: Submit once, then complete the slider challenge.
     await submitAndSolveSlider(loginViewDiv);
-    log('Login successful.', 'success');
-    notifyLoginResult(true);
   }
 
   // =============================================
@@ -695,11 +595,5 @@
     ).set;
     nativeInputValueSetter.call(element, value);
     element.dispatchEvent(new Event('input', { bubbles: true }));
-  }
-
-  function notifyLoginResult(success, message = '') {
-    chrome.runtime.sendMessage({
-      action: 'loginComplete', success, message: redactText(message), taskId: context.taskId
-    }).catch(() => {});
   }
 })();

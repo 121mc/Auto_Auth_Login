@@ -198,6 +198,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         statusCard.classList.add('checking');
         statusText.textContent = '正在登录...';
         break;
+      case 'unconfirmed':
+        statusCard.classList.add('checking');
+        statusText.textContent = '登录未确认';
+        break;
       case 'error':
         statusCard.classList.add('error');
         statusText.textContent = '登录失败';

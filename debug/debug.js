@@ -111,13 +111,13 @@ function render(rows) {
     const card = elements.template.content.firstElementChild.cloneNode(true);
     const disclosure = card.querySelector('.record-disclosure');
     const badge = card.querySelector('.status-badge');
-    const pending = row.status === 'pending';
     const success = row.status === 'success';
     const click = row.captchaType === 'click';
     card.classList.toggle('is-error', row.status === 'error');
     card.querySelector('.type-badge').textContent = click ? '点选验证码' : '滑动验证码';
-    badge.textContent = pending ? '等待结果' : success ? (click ? '已识别' : '成功') : '失败';
-    badge.classList.add(pending ? 'pending' : success ? 'success' : 'error');
+    const labels = { pending: '等待结果', unconfirmed: '未确认', cancelled: '已取消' };
+    badge.textContent = labels[row.status] || (success ? (click ? '已识别' : '成功') : '失败');
+    badge.classList.add(labels[row.status] ? 'pending' : success ? 'success' : 'error');
     card.querySelector('.source').textContent = row.source;
     card.querySelector('.timestamp').textContent = formatTime(row.finishedAt, true) + ' · ' + row.durationMs + ' ms';
     disclosure.addEventListener('toggle', async () => {
@@ -325,7 +325,7 @@ function renderSliderDebugDetails(container, details) {
   container.appendChild(heading);
 
   const outcome = details.outcome || {};
-  if (!['redirect', 'success-class'].includes(outcome.type)) {
+  if (['failure-class', 'exception', 'timeout'].includes(outcome.type)) {
     const failure = document.createElement('div');
     failure.className = 'pipeline-failure';
     failure.textContent = `结果：${outcome.type || '未知'}；${outcome.message || '无详细信息'}`;
@@ -398,6 +398,7 @@ function renderSliderDebugDetails(container, details) {
   timingStage.appendChild(createFacts([
     ['校验结果类型', outcome.type],
     ['结果说明', outcome.message],
+    ...(details.loginOutcome ? [['登录结果', details.loginOutcome.message]] : []),
     ['等待画布', formatDuration(details.timings?.elementsReadyMs)],
     ['重复验证码刷新等待', formatDuration(details.timings?.duplicateChallengeWaitMs)],
     ['等待校验结果', formatDuration(details.timings?.verificationWaitMs)],

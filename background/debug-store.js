@@ -75,15 +75,31 @@ function deleteDebugSession(sessionId) {
   });
 }
 
-function saveDebug(details) {
+function saveDebug(details, loginOutcome = null) {
   const finishedAt = Date.now();
   return runDebugEvent(async () => {
     const data = await readDebugState();
     const sessionId = data.nju_debug_session_id;
-    if (!data.nju_debug_mode || !sessionId || details.sessionId !== sessionId) return;
+    if (!data.nju_debug_mode || !sessionId || details.sessionId !== sessionId) {
+      return { ok: false, skipped: true, error: '调试会话已结束' };
+    }
     const id = details.recordId || crypto.randomUUID();
     const previous = data.nju_debug_index.find(row => row.sessionId === sessionId && row.id === id);
     const key = previous?.key ?? DEBUG_PREFIX + sessionId + '_' + id;
+    if (loginOutcome) {
+      if (previous?.status !== 'pending') return { ok: false, skipped: true };
+      const saved = (await chrome.storage.local.get(key))[key];
+      if (!saved || saved.sessionId !== sessionId) return { ok: false, skipped: true };
+      details = {
+        ...saved,
+        status: ({ confirmed: 'success', failed: 'error' })[loginOutcome.type] || loginOutcome.type,
+        error: loginOutcome.type === 'confirmed' ? '' : loginOutcome.message,
+        debugDetails: {
+          ...saved.debugDetails, loginOutcome, stage: '登录流程已结束',
+          timings: { ...saved.debugDetails?.timings, totalAttemptMs: finishedAt - saved.startedAt }
+        }
+      };
+    }
     const record = redactDebug({
       id, sessionId, captchaType: details.captchaType,
       source: details.captchaType === 'click' ? '选课系统' : '统一身份认证',
@@ -107,7 +123,9 @@ function saveDebug(details) {
       bytes -= old.bytes;
       evicted.push(old.key);
     }
+    if (evicted.includes(key)) return { ok: false, skipped: true, error: '调试记录已超出保留范围' };
     await chrome.storage.local.set({ [key]: record, nju_debug_index: rows });
     if (evicted.length) await chrome.storage.local.remove(evicted);
-  }).catch(error => console.error('保存调试记录失败', redactText(error.message)));
+    return { ok: true };
+  }).catch(error => ({ ok: false, error: redactText(error.message) }));
 }

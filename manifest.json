@@ -29,6 +29,7 @@
       "js": [
         "privacy.js",
         "content/common.js",
+        "content/login-state.js",
         "content/content.js"
       ],
       "run_at": "document_idle"

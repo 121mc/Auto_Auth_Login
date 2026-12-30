@@ -133,9 +133,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       result = handleSolveClickCaptcha(message.imageData, message.debugContext);
       break;
     case 'recordSliderCaptchaDebug':
-      saveDebug({ ...message, captchaType: 'slider' });
-      sendResponse({ ok: true });
-      return false;
+      result = recordSliderDebug(message, sender);
+      break;
     case 'loginContext': result = loginContext(sender); break;
     case 'loginComplete': result = reportLogin(message, sender); break;
     case 'clearLogs': result = clearLogs(); break;

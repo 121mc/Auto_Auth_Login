@@ -1,10 +1,13 @@
 const CHECK_ALARM = 'nju_auth_check';
 const LOGIN_TIMEOUT = 'nju_login_timeout';
+const PAGE_TIMEOUT = 'nju_page_timeout_';
+const LOGIN_TIMEOUT_MS = 120000;
 const LOGIN_URL = 'https://authserver.nju.edu.cn/authserver/login';
 const SUCCESS_URL = 'https://authserver.nju.edu.cn/personalInfo/personCenter/index.html';
 const SETTINGS = ['nju_enabled', 'nju_auth_auto_login', 'nju_page_auto_login', 'nju_username', 'nju_password'];
 
 let currentLogin;
+let pageLogins;
 let request;
 let generation = 0;
 const runLoginEvent = serialQueue();
@@ -15,7 +18,8 @@ function isPage(url, expected) {
 
 async function getLogin() {
   if (currentLogin === undefined) {
-    const { loginTask } = await chrome.storage.session.get('loginTask');
+    const { loginTask, pageLoginTasks = {} } = await chrome.storage.session.get(['loginTask', 'pageLoginTasks']);
+    pageLogins = pageLoginTasks;
     currentLogin = loginTask || null;
   }
   return currentLogin;
@@ -45,7 +49,7 @@ async function openLogin() {
   try {
     // Bind the task before navigation can start a content script.
     tab = await chrome.tabs.create({ url: 'about:blank', active: false });
-    currentLogin = { tabId: tab.id, id: crypto.randomUUID(), expires: Date.now() + 120000 };
+    currentLogin = { tabId: tab.id, id: crypto.randomUUID(), expires: Date.now() + LOGIN_TIMEOUT_MS };
     await chrome.storage.session.set({ loginTask: currentLogin });
     await chrome.alarms.create(LOGIN_TIMEOUT, { when: currentLogin.expires });
     await chrome.storage.local.set({ nju_status: 'logging_in' });
@@ -58,8 +62,13 @@ async function openLogin() {
   }
 }
 
-async function recordResult(success, message, manual = false) {
-  if (!success) {
+async function recordResult(type, message, manual) {
+  if (type === 'unconfirmed') {
+    await chrome.storage.local.set({ nju_status: 'unconfirmed' });
+    addLog(message || '未能确认登录结果', 'warn');
+    return;
+  }
+  if (type !== 'confirmed') {
     await chrome.storage.local.set({ nju_status: 'error' });
     addLog('自动登录失败，' + (message || '原因未知'), 'error');
     return;
@@ -69,58 +78,110 @@ async function recordResult(success, message, manual = false) {
   addLog((manual ? '页面' : '后台') + '自动登录成功', 'success');
 }
 
-async function finishLogin(task, success, message, close = true) {
-  if (!task || currentLogin?.id !== task.id) return;
-  await clearLogin();
-  await recordResult(success, message);
-  if (close) await closeOwnedTab(task.tabId);
+async function taskForTab(tabId) {
+  const owned = await getLogin();
+  return owned?.tabId === tabId ? owned : pageLogins[tabId];
+}
+
+function persistTask(task) {
+  return chrome.storage.session.set(task.manual ? { pageLoginTasks: pageLogins } : { loginTask: task });
+}
+
+async function finishLogin(task, type, message, close = true) {
+  if (!task || (await taskForTab(task.tabId))?.id !== task.id) return;
+  if (task.manual) {
+    delete pageLogins[task.tabId];
+    await persistTask(task);
+    await chrome.alarms.clear(PAGE_TIMEOUT + task.tabId);
+  } else {
+    await clearLogin();
+  }
+  if (task.debug) {
+    const saved = await saveDebug(task.debug, { type, message });
+    if (!saved.ok && !saved.skipped) addLog('保存登录结果失败，' + saved.error, 'warn');
+  }
+  if (type !== 'cancelled' && (!task.manual || !currentLogin)) {
+    await recordResult(type, message, task.manual);
+  }
+  if (close && !task.manual) await closeOwnedTab(task.tabId);
 }
 
 function loginContext(sender) {
   return runLoginEvent(async () => {
     if (!sender.tab || !isPage(sender.url, LOGIN_URL)) return { allowed: false };
-    const task = await getLogin();
-    const owned = task?.tabId === sender.tab.id;
-    const data = await chrome.storage.local.get(['nju_auth_auto_login', 'nju_page_auto_login']);
+    const owned = await getLogin();
+    const tabId = sender.tab.id;
+    if (owned && owned.tabId !== tabId) return { allowed: false };
+    const data = await chrome.storage.local.get(SETTINGS);
     const enabled = data.nju_auth_auto_login ?? (data.nju_page_auto_login === true);
-    return { allowed: enabled && (!task || owned), taskId: owned ? task.id : null };
+    if (!enabled || !data.nju_username || !data.nju_password) return { allowed: false };
+    if (owned && (!data.nju_enabled || owned.expires <= Date.now())) return { allowed: false };
+    if (pageLogins[tabId]) await finishLogin(pageLogins[tabId], 'cancelled', '登录页面已重新加载');
+    const task = owned || { tabId, manual: true, id: crypto.randomUUID(), expires: Date.now() + LOGIN_TIMEOUT_MS };
+    if (task.manual) {
+      pageLogins[tabId] = task;
+      await persistTask(task);
+      await chrome.alarms.create(PAGE_TIMEOUT + tabId, { when: task.expires });
+    }
+    return { allowed: true, taskId: task.id, manual: !!task.manual, expires: task.expires, loginUrl: LOGIN_URL };
+  });
+}
+
+async function senderTask(sender, taskId) {
+  if (!sender.tab || !isPage(sender.url, LOGIN_URL)) return;
+  const task = await taskForTab(sender.tab.id);
+  if (task && task.id === taskId) return task;
+}
+
+function recordSliderDebug(message, sender) {
+  return runLoginEvent(async () => {
+    const task = await senderTask(sender, message.taskId);
+    if (!task || !message.recordId) return { ok: false, skipped: true, error: '登录任务已结束' };
+    if (!['pending', 'error'].includes(message.status)) return { ok: false, error: '调试状态无效' };
+    const saved = await saveDebug({ ...message, captchaType: 'slider' });
+    if (saved.ok) {
+      const { sessionId, recordId } = message;
+      if (message.status === 'pending') {
+        task.debug = { sessionId, recordId };
+      } else if (task.debug?.recordId === recordId) {
+        delete task.debug;
+      }
+      await persistTask(task);
+    }
+    return saved;
   });
 }
 
 function reportLogin(message, sender) {
   return runLoginEvent(async () => {
-    if (!sender.tab || !isPage(sender.url, LOGIN_URL)) return;
-    if (message.success && sender.tab.url &&
-        !isPage(sender.tab.url, LOGIN_URL) && !isPage(sender.tab.url, SUCCESS_URL)) return;
-    const task = await getLogin();
-    if (task) {
-      if (task.tabId !== sender.tab.id || task.id !== message.taskId) return;
-      await finishLogin(task, message.success === true, message.message);
-    } else if (message.taskId === null) {
-      await recordResult(message.success === true, message.message, true);
-    }
+    // Only a browser navigation can confirm a login.
+    if (message.success !== false) return;
+    const task = await senderTask(sender, message.taskId);
+    if (!task) return;
+    await finishLogin(task, message.unconfirmed ? 'unconfirmed' : 'failed', message.message);
   });
 }
 
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (!change.url || isPage(change.url, LOGIN_URL) || change.url === 'about:blank') return;
-  if (currentLogin !== undefined && currentLogin?.tabId !== tabId) return;
+  if (currentLogin !== undefined && currentLogin?.tabId !== tabId && !pageLogins[tabId]) return;
   return runLoginEvent(async () => {
-    const task = await getLogin();
-    if (task?.tabId !== tabId) return;
-    if (isPage(change.url, SUCCESS_URL)) {
-      await finishLogin(task, true);
+    const task = await taskForTab(tabId);
+    if (!task) return;
+    if (task.expires <= Date.now()) {
+      await finishLogin(task, 'unconfirmed', '登录任务已超时', false);
+    } else if (isPage(change.url, SUCCESS_URL)) {
+      await finishLogin(task, 'confirmed', '已进入统一身份认证个人中心');
     } else {
-      await finishLogin(task, false, '登录页跳转到未确认的地址', false);
+      await finishLogin(task, 'unconfirmed', '登录页跳转到未确认的地址', false);
     }
   });
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
-  if (currentLogin !== undefined && currentLogin?.tabId !== tabId) return;
+  if (currentLogin !== undefined && currentLogin?.tabId !== tabId && !pageLogins[tabId]) return;
   return runLoginEvent(async () => {
-    const task = await getLogin();
-    if (task?.tabId === tabId) await finishLogin(task, false, '登录页已关闭', false);
+    await finishLogin(await taskForTab(tabId), 'unconfirmed', '登录页已关闭', false);
   });
 });
 
@@ -162,8 +223,7 @@ function reconcileChecks(checkNow, changed = false) {
     await scheduleCheck(enabled);
     const task = await getLogin();
     if (task && (!enabled || changed || task.expires <= Date.now())) {
-      await clearLogin();
-      await closeOwnedTab(task.tabId);
+      await finishLogin(task, 'cancelled', '登录设置已变更或任务已过期');
     }
     if (!enabled || currentLogin || version !== generation) return;
     if (!checkNow) {
@@ -205,14 +265,21 @@ function reconcileChecks(checkNow, changed = false) {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !SETTINGS.some(key => key in changes)) return;
+  if (SETTINGS.some(key => key !== 'nju_enabled' && key in changes)) {
+    runLoginEvent(async () => {
+      await getLogin();
+      for (const task of Object.values(pageLogins)) await finishLogin(task, 'cancelled', '登录设置已变更');
+    });
+  }
   return reconcileChecks(true, true);
 });
 
 chrome.alarms.onAlarm.addListener(({ name }) => {
   if (name === CHECK_ALARM) return reconcileChecks(true);
-  if (name === LOGIN_TIMEOUT) return runLoginEvent(async () => {
-    const task = await getLogin();
-    if (task && task.expires <= Date.now()) await finishLogin(task, false, '后台登录超时');
+  if (name === LOGIN_TIMEOUT || name.startsWith(PAGE_TIMEOUT)) return runLoginEvent(async () => {
+    const owned = await getLogin();
+    const task = name === LOGIN_TIMEOUT ? owned : pageLogins[name.slice(PAGE_TIMEOUT.length)];
+    if (task && task.expires <= Date.now()) await finishLogin(task, 'unconfirmed', '登录任务超时');
   });
 });
 

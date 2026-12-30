@@ -90,6 +90,9 @@ test('background logins accept only their bound tab and task, once', async () =>
   m.tabs.set(20, { url: login });
   await m.message(result, 20);
   await m.message({ ...result, taskId: 'stale' });
+  await m.message(result);
+  assert.equal(m.state.nju_login_count, undefined);
+  assert.equal(m.state.nju_status, 'logging_in');
   assert.equal(m.session.loginTask.id, taskId);
   assert.equal(m.tabs.size, 2);
   await Promise.all([m.message(result), m.message(result), m.emit('updated', 10, { url: success })]);
@@ -99,13 +102,100 @@ test('background logins accept only their bound tab and task, once', async () =>
   assert.equal(m.session.loginTask, undefined);
 });
 
+async function debugLogin(manual = false) {
+  const m = setup({ nju_debug_session_id: 'run', nju_debug_mode: true, nju_debug_index: [] });
+  if (!manual) await m.context.reconcileChecks(true);
+  const { taskId } = await m.message({ action: 'loginContext' });
+  const row = {
+    action: 'recordSliderCaptchaDebug', sessionId: 'run', recordId: 'attempt', taskId,
+    status: 'pending', debugDetails: { outcome: { type: 'success-class' } }
+  };
+  const record = () => m.state[m.state.nju_debug_index[0].key];
+  return { ...m, taskId, row, record };
+}
+
+test('slider verification survives a later login failure without counting success', async () => {
+  const m = await debugLogin();
+  assert.equal((await m.message(m.row)).ok, true);
+  assert.equal(m.record().status, 'pending');
+  await m.message({ action: 'loginComplete', taskId: m.taskId, success: false, message: '登录被拒绝' });
+  assert.equal(m.state.nju_status, 'error');
+  assert.equal(m.record().debugDetails.outcome.type, 'success-class');
+  assert.equal(m.record().debugDetails.loginOutcome.type, 'failed');
+  assert.equal(m.record().error, '登录被拒绝');
+  assert.equal((await m.message(m.row)).ok, false);
+  await m.emit('updated', 10, { url: success });
+  assert.equal(m.state.nju_login_count, undefined);
+});
+
+test('page login finalizes pending debug once after navigation and worker restart', async () => {
+  const m = await debugLogin(true);
+  m.tabs.set(10, { url: login, active: false });
+  await m.message(m.row);
+  await m.message({ action: 'loginComplete', taskId: m.taskId, success: true });
+  assert.equal(m.state.nju_login_count, undefined);
+  vm.runInContext('currentLogin = undefined; pageLogins = undefined', m.context);
+  await Promise.all([m.emit('updated', 10, { url: success + '?ok' }), m.emit('updated', 10, { url: success })]);
+  assert.equal(m.state.nju_login_count, 1);
+  assert.equal(m.record().status, 'success');
+  assert.equal(m.record().debugDetails.loginOutcome.type, 'confirmed');
+  assert.equal(m.alarms.size, 0);
+  assert.ok(m.tabs.has(10));
+});
+
+test('debug replies reflect committed storage, stale sessions and write errors', async () => {
+  const m = await debugLogin();
+  const stale = await m.message({ ...m.row, sessionId: 'old' });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.skipped, true);
+  const original = m.chrome.storage.local.set;
+  let release;
+  m.chrome.storage.local.set = values => new Promise(resolve => {
+    release = () => resolve(original(values));
+  });
+  let replied = false;
+  const response = m.message(m.row).then(value => { replied = true; return value; });
+  await new Promise(setImmediate);
+  assert.equal(replied, false);
+  release();
+  assert.equal((await response).ok, true);
+  m.chrome.storage.local.set = async () => { throw Error('quota'); };
+  const failure = await m.message(m.row);
+  assert.equal(failure.ok, false);
+  assert.match(failure.error, /quota/);
+  m.chrome.storage.local.set = original;
+  await m.emit('updated', 10, { url: success });
+  assert.equal(m.record().status, 'success');
+});
+
+test('expired navigation, disabling and timeouts never validate a pending slider', async () => {
+  for (const event of ['expired', 'disabled', 'timeout']) {
+    const m = await debugLogin();
+    await m.message(m.row);
+    if (event === 'expired') {
+      vm.runInContext('currentLogin.expires = 0', m.context);
+      await m.emit('updated', 10, { url: success });
+    } else if (event === 'disabled') {
+      m.state.nju_enabled = false;
+      await m.emit('storage', { nju_enabled: {} }, 'local');
+    } else {
+      await m.message({ action: 'loginComplete', success: false, unconfirmed: true, taskId: m.taskId, message: '超时' });
+    }
+    assert.equal(m.session.loginTask, undefined);
+    assert.equal(m.state.nju_login_count, undefined);
+    assert.equal(m.state.nju_status, event === 'disabled' ? 'disabled' : 'unconfirmed');
+    assert.equal(m.record().status, event === 'disabled' ? 'cancelled' : 'unconfirmed');
+  }
+});
+
 test('unrelated updates do no storage I/O and unknown navigation never counts as success', async () => {
   const m = setup();
   for (let i = 0; i < 100; i++) await m.emit('updated', 11, { title: 'changed' });
   assert.equal(m.stats.reads, 0);
   await m.context.reconcileChecks(true);
   await m.emit('updated', 10, { url: 'https://example.invalid/' });
-  assert.equal(m.state.nju_status, 'error');
+  assert.equal(m.state.nju_status, 'unconfirmed');
+  assert.equal(m.state.nju_login_count, undefined);
   assert.ok(m.tabs.has(10));
   assert.equal(m.session.loginTask, undefined);
 });
