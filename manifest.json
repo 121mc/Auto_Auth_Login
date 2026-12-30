@@ -8,7 +8,6 @@
     "alarms",
     "offscreen",
     "tabs",
-    "activeTab",
     "unlimitedStorage"
   ],
   "host_permissions": [
@@ -24,18 +23,36 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://authserver.nju.edu.cn/authserver/login*"],
-      "js": ["content/content.js"],
+      "matches": [
+        "https://authserver.nju.edu.cn/authserver/login*"
+      ],
+      "js": [
+        "privacy.js",
+        "content/common.js",
+        "content/content.js"
+      ],
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://xk.nju.edu.cn/xsxkapp/sys/xsxkapp/*default/index.do"],
-      "js": ["content/content_xk.js"],
+      "matches": [
+        "https://xk.nju.edu.cn/xsxkapp/sys/xsxkapp/*default/index.do"
+      ],
+      "js": [
+        "privacy.js",
+        "content/common.js",
+        "content/content_xk.js"
+      ],
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://selearning.nju.edu.cn/login/index.php*"],
-      "js": ["content/content_selearning.js"],
+      "matches": [
+        "https://selearning.nju.edu.cn/login/index.php*"
+      ],
+      "js": [
+        "privacy.js",
+        "content/common.js",
+        "content/content_selearning.js"
+      ],
       "run_at": "document_idle"
     }
   ],
@@ -51,15 +68,11 @@
   "web_accessible_resources": [
     {
       "resources": [
-        "lib/ort.wasm.min.js",
-        "lib/ort-wasm-simd-threaded.wasm",
-        "lib/ort-wasm-simd-threaded.mjs",
-        "models/common_old.onnx",
-        "models/charset_old.json",
-        "models/common_det.onnx",
-        "recordings/*.json"
+        "recordings/3.json"
       ],
-      "matches": ["<all_urls>"]
+      "matches": [
+        "https://authserver.nju.edu.cn/*"
+      ]
     }
   ]
 }

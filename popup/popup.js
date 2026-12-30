@@ -15,7 +15,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   const clearLogBtn = document.getElementById('clearLogBtn');
   const logArea = document.getElementById('logArea');
   const statusCard = document.getElementById('statusCard');
-  const statusDot = document.getElementById('statusDot');
   const statusText = document.getElementById('statusText');
   const nextCheckTime = document.getElementById('nextCheckTime');
 
@@ -23,7 +22,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const data = await chrome.storage.local.get([
     'nju_username', 'nju_password', 'nju_enabled',
     'nju_auth_auto_login', 'nju_course_auto_login', 'nju_selearning_auto_login', 'nju_page_auto_login',
-    'nju_last_check', 'nju_next_check', 'nju_login_count',
+    'nju_next_check',
     'nju_status', 'nju_logs'
   ]);
 
@@ -38,7 +37,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   selearningAutoLoginToggle.checked = data.nju_selearning_auto_login === true;
   updatePeriodicCheckAvailability();
   updateStatus(data.nju_status || 'idle');
-  updateNextCheckDisplay(data.nju_next_check);
+  let nextCheck = data.nju_next_check;
+  updateNextCheckDisplay(nextCheck);
   renderLogs(data.nju_logs || []);
 
   // ----- Toggle password visibility -----
@@ -79,7 +79,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
       usernameInput.value = username;
       showToast('Record 模式已开启', 'success');
-      addLog('Record 模式已开启，轨迹仅保存在本地模拟页面（' + username + '）');
+      addLog('Record 模式已开启，轨迹仅保存在本地模拟页面');
       return;
     }
 
@@ -91,7 +91,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     await chrome.storage.local.set({
       nju_username: username,
       nju_password: password,
-      nju_debug_mode: debugMode,
+      ...(!debugMode && { nju_debug_mode: false }),
     });
 
     // Never leave the debug marker in the visible or stored username. Both
@@ -110,7 +110,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         return;
       }
       showToast('Debug 模式已开启', 'success');
-      addLog(`Debug 模式已开启，登录账号为 ${username}`);
+      addLog('Debug 模式已开启');
     } else {
       showToast('学号和密码已保存', 'success');
       addLog('学号和密码已保存，Debug 模式未开启');
@@ -120,12 +120,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ----- Toggle settings save immediately -----
   authAutoLoginToggle.addEventListener('change', async () => {
     const enabled = authAutoLoginToggle.checked;
-    await chrome.storage.local.set({ nju_auth_auto_login: enabled });
+    await chrome.storage.local.set({ nju_auth_auto_login: enabled, ...(!enabled && { nju_enabled: false }) });
 
     if (!enabled) {
       periodicCheckToggle.checked = false;
-      await chrome.storage.local.set({ nju_enabled: false });
-      chrome.runtime.sendMessage({ action: 'updateSettings', enabled: false });
     }
     updatePeriodicCheckAvailability();
     showToast(enabled ? '统一身份认证自动登录已开启' : '统一身份认证自动登录已关闭', 'success');
@@ -139,7 +137,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const enabled = periodicCheckToggle.checked;
     await chrome.storage.local.set({ nju_enabled: enabled });
-    chrome.runtime.sendMessage({ action: 'updateSettings', enabled });
     showToast(enabled ? '定时检查已开启' : '定时检查已关闭', 'success');
   });
 
@@ -165,8 +162,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   clearLogBtn.addEventListener('click', async (event) => {
     event.preventDefault();
     event.stopPropagation();
-    await chrome.storage.local.set({ nju_logs: [] });
-    renderLogs([]);
+    await chrome.runtime.sendMessage({ action: 'clearLogs' });
   });
 
   // ----- Listen for status updates from background -----
@@ -177,7 +173,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       updateStatus(changes.nju_status.newValue);
     }
     if (changes.nju_next_check) {
-      updateNextCheckDisplay(changes.nju_next_check.newValue);
+      nextCheck = changes.nju_next_check.newValue;
+      updateNextCheckDisplay(nextCheck);
     }
     if (changes.nju_logs) {
       renderLogs(changes.nju_logs.newValue || []);
@@ -231,35 +228,33 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function renderLogs(logs) {
-    if (!logs || logs.length === 0) {
-      logArea.innerHTML = '<div class="log-empty">暂无日志</div>';
-      return;
-    }
-    logArea.innerHTML = logs.slice(-50).map(log => {
-      const levelClass = log.level === 'error' ? 'log-error' :
-                         log.level === 'success' ? 'log-success' :
-                         log.level === 'warn' ? 'log-warn' : '';
-      const time = new Date(log.time).toLocaleTimeString('zh-CN', {
+    const visible = logs.slice(-50);
+    const previous = new Map(Array.from(logArea.children, item => [item.dataset.id, item]));
+    const fragment = document.createDocumentFragment();
+    const follow = logArea.scrollHeight - logArea.clientHeight - logArea.scrollTop < 20;
+    for (const entry of visible) {
+      const id = entry.id || String(entry.time) + ':' + redactText(entry.msg);
+      if (previous.delete(id)) continue;
+      const line = document.createElement('div');
+      line.dataset.id = id;
+      line.className = 'log-entry';
+      if (['error', 'warn', 'success'].includes(entry.level)) line.classList.add('log-' + entry.level);
+      const time = document.createElement('span');
+      time.className = 'log-time';
+      time.textContent = new Date(entry.time).toLocaleTimeString('zh-CN', {
         hour: '2-digit', minute: '2-digit', second: '2-digit'
       });
-      return `<div class="log-entry ${levelClass}"><span class="log-time">[${time}]</span>${escapeHtml(log.msg)}</div>`;
-    }).join('');
-    logArea.scrollTop = logArea.scrollHeight;
+      line.append(time, redactText(entry.msg));
+      fragment.appendChild(line);
+    }
+    previous.forEach(item => item.remove());
+    if (!visible.length) logArea.innerHTML = '<div class="log-empty">暂无日志</div>';
+    else logArea.appendChild(fragment);
+    if (follow) logArea.scrollTop = logArea.scrollHeight;
   }
 
-  async function addLog(msg, level = 'info') {
-    const data = await chrome.storage.local.get('nju_logs');
-    const logs = data.nju_logs || [];
-    logs.push({ time: Date.now(), msg, level });
-    // Keep last 100 entries
-    if (logs.length > 100) logs.splice(0, logs.length - 100);
-    await chrome.storage.local.set({ nju_logs: logs });
-  }
-
-  function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+  function addLog(msg) {
+    chrome.runtime.sendMessage({ action: 'contentLog', msg }).catch(() => {});
   }
 
   function showToast(msg, type = 'info') {
@@ -281,9 +276,5 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 2000);
   }
 
-  // Update next check time periodically
-  setInterval(async () => {
-    const d = await chrome.storage.local.get('nju_next_check');
-    updateNextCheckDisplay(d.nju_next_check);
-  }, 1000);
+  setInterval(() => updateNextCheckDisplay(nextCheck), 1000);
 });

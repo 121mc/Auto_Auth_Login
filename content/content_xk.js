@@ -10,35 +10,8 @@
   let retryCount = 0;
   let isRunning = false;
 
-  // ---- Logging ----
-  function log(msg, level = 'info') {
-    console.log(`[NJU XK][${level}] ${msg}`);
-    chrome.runtime.sendMessage({ action: 'contentLog', msg: `[选课] ${msg}`, level }).catch(() => {});
-  }
+  const log = (msg, level) => contentLog('[选课] ' + msg, level);
 
-  // ---- Wait for an element to appear in the DOM ----
-  function waitForElement(selector, timeout = 10000) {
-    return new Promise((resolve, reject) => {
-      const el = document.querySelector(selector);
-      if (el) { resolve(el); return; }
-
-      const observer = new MutationObserver(() => {
-        const found = document.querySelector(selector);
-        if (found) {
-          observer.disconnect();
-          resolve(found);
-        }
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
-
-      setTimeout(() => {
-        observer.disconnect();
-        reject(new Error(`Timeout waiting for "${selector}"`));
-      }, timeout);
-    });
-  }
-
-  // ---- Wait for a delay ----
   function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
@@ -405,87 +378,41 @@
     return null;
   }
 
-  function waitForPostLoginAction(timeout = 20000) {
-    return new Promise(resolve => {
-      let settled = false;
-      let observer;
-      let timeoutId;
+  const actionSelector = 'button.bh-btn-primary, #courseBtn, .cv-error-msg, .cv-tips, [class*="error"], [class*="tip"]';
 
-      function finish(result) {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutId);
-        observer.disconnect();
-        resolve(result);
-      }
-
-      function check() {
-        const confirmButton = findConfirmButton();
-        if (confirmButton) {
-          finish({ type: 'confirm', button: confirmButton });
-          return;
-        }
-
-        const courseButton = findCourseButton();
-        if (courseButton) {
-          finish({ type: 'course', button: courseButton });
-          return;
-        }
-
-        if (isCaptchaError()) {
-          finish({ type: 'captcha-error' });
-        }
-      }
-
-      observer = new MutationObserver(check);
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        characterData: true,
-        attributeFilter: ['class', 'style', 'disabled']
-      });
-      timeoutId = setTimeout(() => finish({ type: 'timeout' }), timeout);
-      check();
-    });
+  function affectsAction(change) {
+    const node = change.target;
+    if (change.type === 'characterData') return !!node.parentElement?.closest(actionSelector);
+    if (node.closest(actionSelector)) return true;
+    if (change.type === 'attributes') return !!node.querySelector(actionSelector);
+    return Array.from(change.addedNodes).some(child =>
+      child.nodeType === 1 && (child.matches(actionSelector) || child.querySelector(actionSelector))
+    );
   }
 
-  function clickCourseButton(timeout = 20000) {
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let observer;
-      let timeoutId;
-
-      function finish(error = null) {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeoutId);
-        observer.disconnect();
-        if (error) reject(error);
-        else resolve();
-      }
-
-      function check() {
-        const courseButton = findCourseButton();
-        if (courseButton) {
-          courseButton.click();
-          log('✅ 已点击“开始选课”按钮');
-          finish();
-        }
-      }
-
-      observer = new MutationObserver(check);
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class', 'style', 'disabled']
+  async function waitForPostLoginAction(timeout = 20000) {
+    try {
+      return await waitForElement(() => {
+        const confirm = findConfirmButton();
+        if (confirm) return { type: 'confirm', button: confirm };
+        const course = findCourseButton();
+        if (course) return { type: 'course', button: course };
+        return isCaptchaError() ? { type: 'captcha-error' } : null;
+      }, timeout, document.body, {
+        attributes: ['class', 'style', 'disabled'], text: true, relevant: affectsAction
       });
-      timeoutId = setTimeout(() => {
-        finish(new Error('确认轮次后未找到可点击的“开始选课”按钮'));
-      }, timeout);
-      check();
+    } catch {
+      return { type: 'timeout' };
+    }
+  }
+
+  async function clickCourseButton(timeout = 20000) {
+    const button = await waitForElement(findCourseButton, timeout, document.body, {
+      attributes: ['class', 'style', 'disabled'], relevant: affectsAction,
+      error: '确认轮次后未找到可点击的“开始选课”按钮'
     });
+    button.click();
+    log('✅ 已点击“开始选课”按钮');
   }
 
   async function confirmRoundAndStartCourse(confirmButton) {
@@ -529,8 +456,6 @@
           log('正在识别验证码...');
           const coords = await solveClickCaptcha(captchaSnapshot.imageBase64, {
             attempt: retryCount,
-            pageUrl: window.location.href,
-            imageUrl: captchaSnapshot.src,
             clickYOffset: CAPTCHA_CLICK_Y_OFFSET
           });
           log(`识别成功，点击坐标: ${JSON.stringify(coords)}`);

@@ -6,11 +6,7 @@
 (async function () {
   'use strict';
 
-  // --- Helpers ---
-  function log(msg, level = 'info') {
-    console.log(`[NJU Auto Auth][${level}] ${msg}`);
-    chrome.runtime.sendMessage({ action: 'contentLog', msg, level }).catch(() => {});
-  }
+  const log = contentLog;
 
   function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -398,7 +394,7 @@
   }
 
   async function solveSliderCaptcha(maxAttempts = 5) {
-    const debugState = await chrome.storage.local.get('nju_debug_mode');
+    const debugState = await chrome.storage.local.get(['nju_debug_mode', 'nju_debug_session_id']);
     const sliderDebugEnabled = debugState.nju_debug_mode === true;
     let previousChallengeFingerprint = null;
 
@@ -423,6 +419,7 @@
         timings.totalAttemptMs = performance.now() - performanceStartedAt;
         const saved = await recordSliderDebugAttempt({
           recordId: debugRecordId,
+          sessionId: debugState.nju_debug_session_id,
           status,
           imageData,
           result: status === 'success' ? {
@@ -437,8 +434,7 @@
           context: {
             attempt,
             maxAttempts,
-            challengeFingerprint,
-            pageUrl: window.location.href
+            challengeFingerprint
           },
           debugDetails: {
             schemaVersion: 1,
@@ -602,50 +598,10 @@
     throw new Error('Slider captcha did not appear after submission');
   }
 
-  function waitForElement(selector, container, timeoutMs = 10000) {
-    return new Promise((resolve, reject) => {
-      const el = container.querySelector(selector);
-      if (el) {
-        resolve(el);
-        return;
-      }
-
-      const observer = new MutationObserver(() => {
-        const el = container.querySelector(selector);
-        if (el) {
-          observer.disconnect();
-          resolve(el);
-        }
-      });
-
-      observer.observe(container, { childList: true, subtree: true });
-
-      setTimeout(() => {
-        observer.disconnect();
-        const el = container.querySelector(selector);
-        if (el) {
-          resolve(el);
-        } else {
-          reject(new Error(`等待元素 ${selector} 超时`));
-        }
-      }, timeoutMs);
-    });
-  }
-
-  // --- Check if we should auto-login ---
-  const data = await chrome.storage.local.get([
-    'nju_auto_login_pending', 'nju_username', 'nju_password',
-    'nju_auth_auto_login', 'nju_page_auto_login'
-  ]);
-
-  const isPending = data.nju_auto_login_pending;
-  const authAutoLoginEnabled = data.nju_auth_auto_login ?? data.nju_page_auto_login === true;
-  const isPageLogin = !isPending && authAutoLoginEnabled;
-
-  if (!isPending && !isPageLogin) {
-    // Not triggered by our extension and auto-login not enabled, do nothing
-    return;
-  }
+  const context = await chrome.runtime.sendMessage({ action: 'loginContext' }).catch(() => null);
+  if (!context?.allowed) return;
+  const isPending = Boolean(context.taskId);
+  const data = await chrome.storage.local.get(['nju_username', 'nju_password']);
 
   const username = data.nju_username;
   const password = data.nju_password;
@@ -659,7 +615,7 @@
     return;
   }
 
-  if (isPageLogin) {
+  if (!isPending) {
     log('检测到用户打开了登录页面，自动登录已启用，开始自动填充...');
   } else {
     log('内容脚本已注入，开始自动登录流程...');
@@ -680,19 +636,19 @@
   async function performAutoLogin(username, password) {
     // Step 1: Wait for the login container to exist
     log('等待登录容器加载...');
-    const loginViewDiv = await waitForElement('#loginViewDiv', document.body, 10000);
+    const loginViewDiv = await waitForElement('#loginViewDiv');
 
     // Check if password login is already active
     let usernameField = loginViewDiv.querySelector('.m-account #username');
     if (!usernameField) {
       // Need to switch to password login tab
       log('切换到账号登录标签...');
-      const pwdLoginLink = await waitForElement('#userNameLogin_a', document.body, 5000).catch(() => null);
+      const pwdLoginLink = await waitForElement('#userNameLogin_a', 5000).catch(() => null);
       if (pwdLoginLink) {
         pwdLoginLink.click();
         // Wait for the form to appear inside loginViewDiv
         try {
-          usernameField = await waitForElement('#username', loginViewDiv, 3000);
+          usernameField = await waitForElement('#username', 3000, loginViewDiv);
         } catch(e) {}
       }
 
@@ -726,7 +682,7 @@
     // Step 4: Submit once, then complete the slider challenge.
     await submitAndSolveSlider(loginViewDiv);
     log('Login successful.', 'success');
-    notifyLoginResult(true, '', isPageLogin);
+    notifyLoginResult(true);
   }
 
   // =============================================
@@ -741,33 +697,9 @@
     element.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
-  function notifyLoginResult(success, message = '', userInitiated = false) {
+  function notifyLoginResult(success, message = '') {
     chrome.runtime.sendMessage({
-      action: 'loginComplete',
-      success,
-      message,
-      userInitiated,
-      tabId: null // Background will get tabId from sender
+      action: 'loginComplete', success, message: redactText(message), taskId: context.taskId
     }).catch(() => {});
   }
-
-  // --- Monitor page navigation for login result ---
-  // If the page navigates away from login, it means success
-  const originalUrl = window.location.href;
-  const navigationObserver = new MutationObserver(() => {
-    if (!window.location.href.includes('authserver/login') && 
-        window.location.href !== originalUrl) {
-      log('页面已跳转，登录成功！', 'success');
-      notifyLoginResult(true, '', isPageLogin);
-    }
-  });
-
-  // Also listen for beforeunload as a signal
-  window.addEventListener('beforeunload', () => {
-    // If we're navigating away from login page, it likely means success
-    if (window.location.href !== originalUrl) {
-      notifyLoginResult(true, '', isPageLogin);
-    }
-  });
-
 })();

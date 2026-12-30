@@ -1,78 +1,140 @@
-const DEBUG_RECORD_PREFIX = 'nju_debug_record_';
-
 const elements = {
   modeBadge: document.getElementById('modeBadge'),
   totalCount: document.getElementById('totalCount'),
   successCount: document.getElementById('successCount'),
   errorCount: document.getElementById('errorCount'),
   averageTime: document.getElementById('averageTime'),
-  sessionStarted: document.getElementById('sessionStarted'),
+  sessionSelect: document.getElementById('sessionSelect'),
+  sessionSize: document.getElementById('sessionSize'),
+  notice: document.getElementById('notice'),
   emptyState: document.getElementById('emptyState'),
   recordList: document.getElementById('recordList'),
   template: document.getElementById('recordTemplate'),
-  clearBtn: document.getElementById('clearBtn'),
+  deleteBtn: document.getElementById('deleteBtn'),
   exportBtn: document.getElementById('exportBtn')
 };
 
 let currentSessionId = null;
+let state;
 let records = [];
+const cards = new Map();
 
 document.addEventListener('DOMContentLoaded', initialize);
 
+function showError(error) {
+  elements.notice.textContent = '操作失败，' + redactText(error.message);
+  elements.notice.hidden = false;
+}
+
 async function initialize() {
-  await loadState();
-  elements.clearBtn.addEventListener('click', clearRecords);
-  elements.exportBtn.addEventListener('click', exportRecords);
-
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'local') return;
-
-    if (changes.nju_debug_mode || changes.nju_debug_session_id || changes.nju_debug_started_at) {
-      loadState();
-      return;
-    }
-
-    let changed = false;
-    for (const [key, change] of Object.entries(changes)) {
-      if (!key.startsWith(DEBUG_RECORD_PREFIX)) continue;
-      changed = true;
-      if (change.newValue && change.newValue.sessionId === currentSessionId) {
-        const existingIndex = records.findIndex(record => record.id === change.newValue.id);
-        if (existingIndex === -1) records.push(change.newValue);
-        else records[existingIndex] = change.newValue;
-      } else if (change.oldValue) {
-        records = records.filter(record => record.id !== change.oldValue.id);
-      }
-    }
-    if (changed) render();
+  elements.sessionSelect.addEventListener('change', () => {
+    currentSessionId = elements.sessionSelect.value;
+    elements.notice.hidden = true;
+    displaySession();
   });
+  elements.deleteBtn.addEventListener('click', () => deleteSession().catch(showError));
+  elements.exportBtn.addEventListener('click', () => exportRecords().catch(showError));
+  const updates = {};
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    const keys = ['nju_debug_mode', 'nju_debug_session_id', 'nju_debug_started_at', 'nju_debug_index'];
+    if (!keys.some(key => key in changes)) return;
+    const next = state || updates;
+    const follow = !state || currentSessionId === state.nju_debug_session_id;
+    for (const key of keys) {
+      if (changes[key]) next[key] = changes[key].newValue;
+    }
+    if (state) updateSessions(follow);
+  });
+  try {
+    const snapshot = await chrome.runtime.sendMessage({ action: 'debugSnapshot' });
+    if (snapshot.error) throw new Error(snapshot.error);
+    state = { ...snapshot, ...updates };
+    updateSessions(true);
+  } catch (error) {
+    showError(error);
+  }
 }
 
-async function loadState() {
-  const data = await chrome.storage.local.get(null);
-  currentSessionId = data.nju_debug_session_id || null;
-  records = Object.entries(data)
-    .filter(([key, value]) => key.startsWith(DEBUG_RECORD_PREFIX)
-      && value && value.sessionId === currentSessionId)
-    .map(([, value]) => value);
-
-  const active = data.nju_debug_mode === true;
-  elements.modeBadge.classList.toggle('active', active);
-  elements.modeBadge.querySelector('span').textContent = active ? 'Debug 记录中' : 'Debug 已关闭';
-  elements.sessionStarted.textContent = data.nju_debug_started_at
-    ? formatTime(data.nju_debug_started_at)
-    : '-';
-  render();
+function updateSessions(follow) {
+  const active = state.nju_debug_session_id;
+  const recording = Boolean(state.nju_debug_mode && active);
+  const sessions = new Map();
+  if (active) sessions.set(active, { start: state.nju_debug_started_at, count: 0 });
+  for (const row of state.nju_debug_index || []) {
+    const item = sessions.get(row.sessionId) || { count: 0 };
+    item.start ??= row.sessionStartedAt || row.startedAt;
+    item.count++;
+    sessions.set(row.sessionId, item);
+  }
+  const sorted = Array.from(sessions).sort((a, b) => b[1].start - a[1].start);
+  if (follow || !sessions.has(currentSessionId)) {
+    currentSessionId = active || sorted[0]?.[0] || null;
+  }
+  const options = sorted.map(([id, item]) => {
+    const label = (id === active && recording ? '正在记录 · ' : '历史会话 · ') +
+      formatTime(item.start, true) + ' · ' + item.count + ' 条';
+    return new Option(label, id, false, id === currentSessionId);
+  });
+  elements.sessionSelect.replaceChildren(...(options.length ? options : [new Option('暂无会话', '')]));
+  elements.sessionSelect.disabled = !options.length;
+  elements.modeBadge.classList.toggle('active', recording);
+  elements.modeBadge.querySelector('span').textContent = recording ? 'Debug 记录中' : 'Debug 已关闭';
+  displaySession();
 }
 
-function render() {
-  records.sort((a, b) => b.finishedAt - a.finishedAt);
-  elements.recordList.replaceChildren();
+function displaySession() {
+  const rows = (state.nju_debug_index || []).filter(row => row.sessionId === currentSessionId);
+  const bytes = rows.reduce((sum, row) => sum + row.bytes, 0);
+  elements.sessionSize.textContent = bytes >= 1048576
+    ? (bytes / 1048576).toFixed(2) + ' MiB' : Math.ceil(bytes / 1024) + ' KiB';
+  elements.exportBtn.disabled = !rows.length;
+  elements.deleteBtn.disabled = !rows.length;
+  const waiting = state.nju_debug_mode && state.nju_debug_session_id === currentSessionId;
+  elements.emptyState.querySelector('h2').textContent = waiting ? '等待验证码识别' : '暂无调试记录';
+  elements.emptyState.querySelector('p').hidden = !waiting;
+  render(rows);
+}
 
-  for (const record of records) {
-    elements.recordList.appendChild(createRecordCard(record));
+function render(rows) {
+  records = rows;
+  const retained = new Set(records.map(row => row.key));
+  for (const [id, item] of cards) {
+    if (retained.has(id)) continue;
+    item.card.remove();
+    cards.delete(id);
   }
 
+  for (const [position, row] of records.entries()) {
+    const previous = cards.get(row.key);
+    if (previous?.revision === row.revision) continue;
+    const card = elements.template.content.firstElementChild.cloneNode(true);
+    const disclosure = card.querySelector('.record-disclosure');
+    const badge = card.querySelector('.status-badge');
+    const pending = row.status === 'pending';
+    const success = row.status === 'success';
+    const click = row.captchaType === 'click';
+    card.classList.toggle('is-error', row.status === 'error');
+    card.querySelector('.type-badge').textContent = click ? '点选验证码' : '滑动验证码';
+    badge.textContent = pending ? '等待结果' : success ? (click ? '已识别' : '成功') : '失败';
+    badge.classList.add(pending ? 'pending' : success ? 'success' : 'error');
+    card.querySelector('.source').textContent = row.source;
+    card.querySelector('.timestamp').textContent = formatTime(row.finishedAt, true) + ' · ' + row.durationMs + ' ms';
+    disclosure.addEventListener('toggle', async () => {
+      if (!disclosure.open || disclosure.dataset.loaded) return;
+      disclosure.dataset.loaded = 'true';
+      const key = row.key;
+      const record = (await chrome.storage.local.get(key))[key];
+      if (!card.isConnected || !record || record.sessionId !== currentSessionId) return;
+      fillRecordCard(card, redactDebug(record));
+    });
+    if (previous) {
+      disclosure.open = previous.card.querySelector('.record-disclosure').open;
+      previous.card.remove();
+    }
+    cards.set(row.key, { card, revision: row.revision });
+    elements.recordList.insertBefore(card, elements.recordList.children[position] || null);
+  }
   const successCount = records.filter(record => record.status === 'success').length;
   const errorCount = records.filter(record => record.status === 'error').length;
   const totalDuration = records.reduce((sum, record) => sum + (Number(record.durationMs) || 0), 0);
@@ -85,21 +147,11 @@ function render() {
   elements.emptyState.hidden = records.length > 0;
 }
 
-function createRecordCard(record) {
-  const card = elements.template.content.firstElementChild.cloneNode(true);
+function fillRecordCard(card, record) {
   const isClick = record.captchaType === 'click';
   const isSlider = record.captchaType === 'slider';
   const success = record.status === 'success';
   const pending = record.status === 'pending';
-  card.classList.toggle('is-error', record.status === 'error');
-  card.querySelector('.type-badge').textContent = isClick
-    ? '点选验证码'
-    : (isSlider ? '滑动验证码' : '字符验证码');
-  const statusBadge = card.querySelector('.status-badge');
-  statusBadge.textContent = pending ? '等待结果' : (success ? '成功' : '失败');
-  statusBadge.classList.add(pending ? 'pending' : (success ? 'success' : 'error'));
-  card.querySelector('.source').textContent = record.source || '未知来源';
-  card.querySelector('.timestamp').textContent = formatTime(record.finishedAt, true);
   card.querySelector('.duration').textContent = `${record.durationMs} ms`;
   card.querySelector('.attempt').textContent = record.context?.attempt ?? '-';
   card.querySelector('.raw-timestamp').textContent = String(record.finishedAt);
@@ -657,25 +709,36 @@ function formatBoxObject(box) {
   return box ? `[${box.x1}, ${box.y1}, ${box.x2}, ${box.y2}]` : '-';
 }
 
-async function clearRecords() {
-  const data = await chrome.storage.local.get(null);
-  const keys = Object.keys(data).filter(key => key.startsWith(DEBUG_RECORD_PREFIX));
-  if (keys.length > 0) await chrome.storage.local.remove(keys);
-  records = [];
-  render();
+async function deleteSession() {
+  const sessionId = currentSessionId;
+  if (!sessionId || !records.length) return;
+  const active = state.nju_debug_mode && state.nju_debug_session_id === sessionId;
+  const start = formatTime(records[0].sessionStartedAt, true);
+  const question = '确定删除 ' + start + ' 开始的会话及其全部 ' + records.length + ' 条记录吗？' +
+    (active ? '删除后将开启新会话继续记录。' : '') + '此操作无法撤销。';
+  if (!window.confirm(question)) return;
+  elements.notice.hidden = true;
+  const response = await chrome.runtime.sendMessage({ action: 'deleteDebugSession', sessionId });
+  if (response.error) throw new Error(response.error);
 }
 
-function exportRecords() {
-  const payload = {
-    exportedAt: Date.now(),
-    sessionId: currentSessionId,
-    records
-  };
+async function exportRecords() {
+  const sessionId = currentSessionId;
+  if (!sessionId || !records.length) return;
+  elements.notice.hidden = true;
+  const sessionStartedAt = records[0].sessionStartedAt;
+  const keys = records.map(row => row.key);
+  const data = await chrome.storage.local.get(keys);
+  const selected = keys.map(key => data[key]);
+  if (selected.some(row => row?.sessionId !== sessionId)) {
+    throw new Error('会话记录已经变更，请重新导出。');
+  }
+  const payload = { exportedAt: Date.now(), sessionId, sessionStartedAt, records: selected.map(redactDebug) };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = `nju-captcha-debug-${Date.now()}.json`;
+  anchor.download = `nju-captcha-debug-${sessionStartedAt}-${sessionId.slice(0, 8)}.json`;
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

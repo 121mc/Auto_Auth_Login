@@ -39,9 +39,22 @@ body {
 }
 
 h1 { margin: 0; font-size: clamp(24px, 3vw, 38px); letter-spacing: -.03em; }
-.subtitle { margin: 8px 0 0; color: #94a3b8; font-size: 14px; }
 
-.actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.session-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+.session-bar label { color: #cbd5e1; font-size: 14px; font-weight: 600; }
+.session-bar select {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid #334155;
+  border-radius: 9px;
+  background: #111827;
+  padding: 9px 12px;
+  color: #e8edf6;
+  font: 14px/1.4 system-ui, sans-serif;
+}
+.session-bar select:focus-visible { outline: 2px solid #5eead4; }
+.session-bar button:disabled { opacity: .5; cursor: default; }
+#notice { color: #fda4af; }
 
 button, .mode-badge {
   min-height: 38px;
@@ -93,6 +106,10 @@ main { width: min(1280px, calc(100% - 48px)); margin: 30px auto 80px; }
 .record-list { display: grid; gap: 18px; margin-top: 24px; }
 .record-card { border: 1px solid #1e293b; border-radius: 14px; overflow: hidden; background: rgba(15, 23, 42, .8); box-shadow: 0 12px 30px rgba(0, 0, 0, .15); }
 .record-card.is-error { border-color: rgba(244, 63, 94, .42); }
+.record-disclosure { color: inherit; font-size: inherit; }
+.record-disclosure > summary::after { content: '▸'; color: #94a3b8; }
+.record-disclosure[open] > summary::after { transform: rotate(90deg); }
+.record-disclosure .timestamp { margin-left: auto; }
 .record-head { display: flex; justify-content: space-between; gap: 20px; align-items: center; padding: 14px 18px; border-bottom: 1px solid #1e293b; }
 .record-title-row { display: flex; align-items: center; gap: 9px; }
 .record-title-row .source { color: #cbd5e1; font-size: 14px; }
@@ -178,7 +195,7 @@ summary { cursor: pointer; user-select: none; }
 .detection-box span { position: absolute; top: -17px; left: -1px; padding: 2px 4px; border-radius: 3px; background: #0369a1; color: #e0f2fe; font: 8px/1 ui-monospace, monospace; }
 
 @media (max-width: 900px) {
-  .topbar { align-items: flex-start; flex-direction: column; }
+  .topbar { gap: 12px; }
   .summary { grid-template-columns: repeat(3, 1fr); }
   .summary > div { border-bottom: 1px solid #1e293b; }
   .record-body { grid-template-columns: 1fr; }
